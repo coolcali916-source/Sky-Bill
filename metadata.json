@@ -1,0 +1,6 @@
+{
+  "name": "SkyBill",
+  "description": "Full-stack TRICARE West clinical billing, TriWest referral extraction, ScheduleVet inbox sync, and Superbill PDF studio for Dr. Jason Smith (Sky Therapist MSO LLC).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

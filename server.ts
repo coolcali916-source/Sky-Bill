@@ -1,0 +1,1348 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs';
+import multer from 'multer';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import {
+  consumeMicrosoftExchangeCode,
+  createMicrosoftExchangeCode,
+  createMicrosoftSession,
+  requireAuth,
+  revokeMicrosoftSession,
+  type AuthRequest,
+} from './src/server/auth.ts';
+import {
+  createAppointment,
+  deleteAppointment,
+  deleteClaim,
+  deletePatient,
+  exportFullDatabaseSnapshot,
+  getClaimById,
+  getDashboardSummary,
+  getPatientById,
+  getProviderSettings,
+  getRateSheet,
+  hasEmailBeenSynced,
+  listAppointments,
+  listAuthorizations,
+  listClaims,
+  listCommunications,
+  listEmailSyncLogs,
+  listPatients,
+  recordCommunication,
+  recordEmailSyncLog,
+  saveClaim,
+  updateAppointment,
+  updateClaimPortalSync,
+  updateProviderSettings,
+  upsertAuthorization,
+  upsertPatient,
+} from './src/server/db.ts';
+import {
+  parseScheduleVetEmailWithGemini,
+  parseScheduleVetTextDeterministic,
+  parseTriWestReferralPdf,
+} from './src/server/gemini.ts';
+import { generateFilledSuperbillPdf } from './src/server/superbillPdf.ts';
+import type { GmailAttachmentMeta, GmailScheduleVetMessage } from './src/types/skybill.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+const SAMPLE_FILES: Record<string, string> = {
+  'R._ACEBO_Patient_Referral_39e7c284.pdf': path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/R._ACEBO_Patient_Referral_39e7c284.pdf'
+  ),
+  'Appt_Email_e9f233b7.pdf': path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Appt_Email_e9f233b7.pdf'
+  ),
+};
+
+// In-memory Microsoft/Outlook OAuth state & access token store
+const outlookStates = new Map<
+  string,
+  { mode: 'signin' | 'connect'; uid?: string; redirectUri: string; expiresAt: number }
+>();
+const outlookTokens = new Map<
+  string,
+  { accessToken: string; expiresAt: number; accountEmail?: string; displayName?: string }
+>();
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 }, // 15MB
+  fileFilter: (_req, file, cb) => {
+    const isPdf =
+      file.mimetype === 'application/pdf' ||
+      file.originalname.toLowerCase().endsWith('.pdf');
+    if (!isPdf) {
+      cb(new Error('Only PDF files are accepted.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function savePdfToUploads(buffer: Buffer): { filename: string; url: string } {
+  const filename = `referral-${crypto.randomUUID()}.pdf`;
+  const target = path.resolve(UPLOADS_DIR, filename);
+  if (!target.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid upload path.');
+  }
+  fs.writeFileSync(target, buffer);
+  return { filename, url: `/api/uploads/${filename}` };
+}
+
+function decodeBase64Url(input: string): Buffer {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  return Buffer.from(normalized, 'base64');
+}
+
+function extractGmailBodyAndAttachments(payload: any): {
+  bodyText: string;
+  attachments: GmailAttachmentMeta[];
+} {
+  let bodyText = '';
+  const attachments: GmailAttachmentMeta[] = [];
+
+  const walk = (part: any) => {
+    if (!part) return;
+    const filename = part.filename || '';
+    const mimeType = part.mimeType || '';
+    if (filename && part.body?.attachmentId) {
+      if (mimeType === 'application/pdf' || filename.toLowerCase().endsWith('.pdf')) {
+        attachments.push({
+          filename,
+          attachmentId: part.body.attachmentId,
+          mimeType: mimeType || 'application/pdf',
+          size: Number(part.body.size || 0),
+        });
+      }
+    } else if (mimeType === 'text/plain' && part.body?.data) {
+      bodyText += '\n' + decodeBase64Url(part.body.data).toString('utf8');
+    } else if (mimeType === 'text/html' && part.body?.data && !bodyText) {
+      const html = decodeBase64Url(part.body.data).toString('utf8');
+      const stripped = html
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/p>/gi, '\n')
+        .replace(/<\/div>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&amp;/g, '&');
+      bodyText += '\n' + stripped;
+    }
+
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) {
+        walk(child);
+      }
+    }
+  };
+
+  walk(payload);
+  return { bodyText: bodyText.trim(), attachments };
+}
+
+function getHeaderValue(headers: Array<{ name: string; value: string }> | undefined, name: string): string {
+  if (!Array.isArray(headers)) return '';
+  const found = headers.find((h) => h.name.toLowerCase() === name.toLowerCase());
+  return found?.value || '';
+}
+
+function getAppBaseUrl(): string {
+  return (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+}
+
+async function createApp() {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'SkyBill' });
+  });
+
+  // Protected uploaded PDF viewer
+  app.get('/api/uploads/:filename', requireAuth, (req: AuthRequest, res) => {
+    const filename = String(req.params.filename || '');
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+    const resolved = path.resolve(UPLOADS_DIR, filename);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.sendFile(resolved);
+  });
+
+  // Dashboard & Settings
+  app.get('/api/dashboard', requireAuth, (_req, res) => {
+    res.json({
+      summary: getDashboardSummary(),
+      settings: getProviderSettings(),
+      portalSecretsConfigured: Boolean(
+        process.env.SKYTHERAPIST_PORTAL_USERNAME && process.env.SKYTHERAPIST_PORTAL_PASSWORD
+      ),
+    });
+  });
+
+  app.get('/api/settings', requireAuth, (_req, res) => {
+    res.json({
+      settings: getProviderSettings(),
+      portalSecretsConfigured: Boolean(
+        process.env.SKYTHERAPIST_PORTAL_USERNAME && process.env.SKYTHERAPIST_PORTAL_PASSWORD
+      ),
+      outlookConfigured: Boolean(
+        process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
+      ),
+      outlookCallbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
+    });
+  });
+
+  app.put('/api/settings', requireAuth, (req, res) => {
+    try {
+      const updated = updateProviderSettings(req.body || {});
+      res.json(updated);
+    } catch (err: any) {
+      res.status(400).json({ error: err.message || 'Failed to update settings.' });
+    }
+  });
+
+  app.get('/api/rates', requireAuth, (_req, res) => {
+    res.json(getRateSheet());
+  });
+
+  // Database export backup (JSON)
+  app.get('/api/database/export', requireAuth, (_req, res) => {
+    const snapshot = exportFullDatabaseSnapshot();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="skybill-sqlite-backup-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.send(JSON.stringify(snapshot, null, 2));
+  });
+
+  // Patients CRUD
+  app.get('/api/patients', requireAuth, (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    res.json(listPatients(search));
+  });
+
+  app.post('/api/patients', requireAuth, (req, res) => {
+    const body = req.body || {};
+    if (!body.fullName || typeof body.fullName !== 'string' || !body.fullName.trim()) {
+      res.status(400).json({ error: 'Patient full name is required.' });
+      return;
+    }
+    const patient = upsertPatient(body);
+    res.status(201).json(patient);
+  });
+
+  app.put('/api/patients/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid patient ID.' });
+      return;
+    }
+    const existing = getPatientById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Patient not found.' });
+      return;
+    }
+    const patient = upsertPatient({ ...req.body, id, fullName: req.body?.fullName || existing.fullName });
+    res.json(patient);
+  });
+
+  app.delete('/api/patients/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid patient ID.' });
+      return;
+    }
+    res.json({ deleted: deletePatient(id) });
+  });
+
+  // Authorizations
+  app.get('/api/authorizations', requireAuth, (req, res) => {
+    const patientId = req.query.patientId ? Number(req.query.patientId) : undefined;
+    res.json(listAuthorizations(patientId && Number.isInteger(patientId) ? patientId : undefined));
+  });
+
+  // TriWest Referral PDF upload + Gemini AI extraction -> SQLite storage
+  app.post('/api/referrals/parse', requireAuth, upload.single('file'), async (req, res) => {
+    try {
+      let pdfBuffer: Buffer;
+      let originalFilename: string;
+      let storedUrl: string;
+
+      if (req.file) {
+        pdfBuffer = req.file.buffer;
+        originalFilename = req.file.originalname;
+        const saved = savePdfToUploads(pdfBuffer);
+        storedUrl = saved.url;
+      } else if (
+        typeof req.body?.sampleFile === 'string' &&
+        Object.hasOwn(SAMPLE_FILES, req.body.sampleFile)
+      ) {
+        const samplePath = SAMPLE_FILES[req.body.sampleFile];
+        pdfBuffer = fs.readFileSync(samplePath);
+        originalFilename = req.body.sampleFile;
+        storedUrl = `/assets/aistudio/${req.body.sampleFile}`;
+      } else {
+        res.status(400).json({ error: 'Please upload a TriWest Patient Referral PDF.' });
+        return;
+      }
+
+      const parsed = await parseTriWestReferralPdf(pdfBuffer, originalFilename);
+      const totalVisits = parsed.authorizedServices.reduce((sum, s) => {
+        // Count primary treatment visits (exclude interactive complexity add-on 90785 from total cap)
+        if (s.codeLow === '90785') return sum;
+        return Math.max(sum, Number(s.qty || 0));
+      }, 0) || parsed.authorizedServices.reduce((sum, s) => sum + Number(s.qty || 0), 0);
+
+      const patient = upsertPatient({
+        fullName: parsed.beneficiaryName || originalFilename.replace(/\.pdf$/i, ''),
+        dob: parsed.dob,
+        phone: parsed.phone,
+        sponsorName: parsed.sponsorName,
+        sponsorSsnLast4: parsed.sponsorSsnLast4,
+        dodId: parsed.dodId,
+        dbnId: parsed.dbnId,
+        insurancePlan: parsed.insurancePlan || 'TRICARE West',
+        groupNumber: parsed.dmisCode ? `DMIS ${parsed.dmisCode}` : '',
+        primaryIcd10: parsed.primaryIcd10,
+        primaryDxDesc: parsed.primaryDxDesc,
+        clinicalNotes: parsed.clinicalNotes,
+        referralPdfUrl: storedUrl,
+        referralFilename: originalFilename,
+      });
+
+      const authorization = upsertAuthorization({
+        patientId: patient.id,
+        triwestRefNumber: parsed.triwestRefNumber,
+        utn: parsed.utn,
+        mtfOrderNumber: parsed.mtfOrderNumber,
+        dmisCode: parsed.dmisCode,
+        dmisName: parsed.dmisName,
+        requestingProvider: parsed.requestingProvider,
+        requestingNpi: parsed.requestingNpi,
+        mtfPhone: parsed.mtfPhone,
+        mtfFax: parsed.mtfFax,
+        validFrom: parsed.validFrom,
+        validTo: parsed.validTo,
+        location: parsed.location,
+        status: parsed.status || 'Approved',
+        visitType: parsed.visitType || 'EVALUATE AND TREAT',
+        authorizedServices: parsed.authorizedServices,
+        visitsAuthorized: totalVisits || 1,
+        visitsUsed: 0,
+        sourcePdfUrl: storedUrl,
+      });
+
+      res.json({ parsed, patient, authorization });
+    } catch (err: any) {
+      console.error('Referral PDF parse error:', err);
+      res.status(500).json({ error: err.message || 'Failed to parse referral PDF with Gemini AI.' });
+    }
+  });
+
+  // Appointments CRUD
+  app.get('/api/appointments', requireAuth, (req, res) => {
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const patientId = req.query.patientId ? Number(req.query.patientId) : undefined;
+    res.json(
+      listAppointments({
+        status,
+        patientId: patientId && Number.isInteger(patientId) ? patientId : undefined,
+      })
+    );
+  });
+
+  app.post('/api/appointments', requireAuth, (req, res) => {
+    const body = req.body || {};
+    const patientId = Number(body.patientId);
+    if (!Number.isInteger(patientId) || !body.appointmentDate) {
+      res.status(400).json({ error: 'Patient and appointment date are required.' });
+      return;
+    }
+    const appt = createAppointment({
+      patientId,
+      authorizationId: body.authorizationId ? Number(body.authorizationId) : null,
+      appointmentDate: String(body.appointmentDate),
+      appointmentTime: body.appointmentTime ? String(body.appointmentTime) : '10:00',
+      serviceType: body.serviceType ? String(body.serviceType) : 'Psychotherapy (45 min)',
+      cptCode: body.cptCode ? String(body.cptCode) : '90834',
+      telehealth: body.telehealth !== false,
+      status: body.status || 'scheduled',
+      source: body.source || 'manual',
+      notes: body.notes ? String(body.notes) : '',
+    });
+    res.status(201).json(appt);
+  });
+
+  app.patch('/api/appointments/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid appointment ID.' });
+      return;
+    }
+    const updated = updateAppointment(id, req.body || {});
+    if (!updated) {
+      res.status(404).json({ error: 'Appointment not found.' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.delete('/api/appointments/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid appointment ID.' });
+      return;
+    }
+    res.json({ deleted: deleteAppointment(id) });
+  });
+
+  // Claims & Superbill PDF Export
+  app.get('/api/claims', requireAuth, (_req, res) => {
+    res.json(listClaims());
+  });
+
+  app.post('/api/claims', requireAuth, (req, res) => {
+    const body = req.body || {};
+    const patientId = Number(body.patientId);
+    if (!Number.isInteger(patientId)) {
+      res.status(400).json({ error: 'Valid patientId is required.' });
+      return;
+    }
+    const saved = saveClaim({
+      ...body,
+      patientId,
+      rateTrack: body.rateTrack === 'med_mgmt_60' ? 'med_mgmt_60' : 'therapy_65',
+      lineItems: Array.isArray(body.lineItems) ? body.lineItems : [],
+    });
+    res.status(201).json(saved);
+  });
+
+  app.put('/api/claims/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    const body = req.body || {};
+    if (!Number.isInteger(id) || !Number.isInteger(Number(body.patientId))) {
+      res.status(400).json({ error: 'Valid claim ID and patientId are required.' });
+      return;
+    }
+    const saved = saveClaim({
+      ...body,
+      id,
+      patientId: Number(body.patientId),
+      rateTrack: body.rateTrack === 'med_mgmt_60' ? 'med_mgmt_60' : 'therapy_65',
+      lineItems: Array.isArray(body.lineItems) ? body.lineItems : [],
+    });
+    res.json(saved);
+  });
+
+  app.delete('/api/claims/:id', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid claim ID.' });
+      return;
+    }
+    res.json({ deleted: deleteClaim(id) });
+  });
+
+  app.get('/api/claims/:id/pdf', requireAuth, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id)) {
+        res.status(400).json({ error: 'Invalid claim ID.' });
+        return;
+      }
+      const claim = getClaimById(id);
+      if (!claim) {
+        res.status(404).json({ error: 'Claim not found.' });
+        return;
+      }
+      const flatten = req.query.flatten !== '0';
+      const download = req.query.download === '1';
+      const pdfBytes = await generateFilledSuperbillPdf(claim, flatten);
+      const safeName = `${claim.claimNumber}-${(claim.patientName || 'Superbill').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `${download ? 'attachment' : 'inline'}; filename="${safeName}"`
+      );
+      res.send(Buffer.from(pdfBytes));
+    } catch (err: any) {
+      console.error('Superbill PDF generation failed:', err);
+      res.status(500).json({ error: err.message || 'Failed to generate Superbill PDF.' });
+    }
+  });
+
+  // SkyTherapist Portal Sync (https://portal.skytherapist.io — strict host allowlist, zero hardcoded passwords)
+  app.post('/api/portal/check-connection', requireAuth, async (_req, res) => {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 7000);
+      const response = await fetch('https://portal.skytherapist.io', {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      res.json({
+        reachable: response.status < 500,
+        statusCode: response.status,
+        portalUrl: 'https://portal.skytherapist.io',
+        credentialsConfiguredInSecrets: Boolean(
+          process.env.SKYTHERAPIST_PORTAL_USERNAME && process.env.SKYTHERAPIST_PORTAL_PASSWORD
+        ),
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      res.json({
+        reachable: false,
+        statusCode: 0,
+        portalUrl: 'https://portal.skytherapist.io',
+        credentialsConfiguredInSecrets: Boolean(
+          process.env.SKYTHERAPIST_PORTAL_USERNAME && process.env.SKYTHERAPIST_PORTAL_PASSWORD
+        ),
+        error: err.message || 'Could not reach portal.skytherapist.io from server.',
+        checkedAt: new Date().toISOString(),
+      });
+    }
+  });
+
+  app.post('/api/portal/claims/:id/sync', requireAuth, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid claim ID.' });
+      return;
+    }
+    const { portalSyncStatus, portalClaimRef, claimStatus } = req.body || {};
+    const allowedSync = new Set(['not_synced', 'queued', 'synced', 'needs_review']);
+    const nextSync = allowedSync.has(portalSyncStatus) ? portalSyncStatus : 'synced';
+    const ref = typeof portalClaimRef === 'string' && portalClaimRef.trim()
+      ? portalClaimRef.trim()
+      : `SKY-${Date.now().toString().slice(-6)}`;
+
+    const updated = updateClaimPortalSync(id, nextSync, ref, claimStatus);
+    if (!updated) {
+      res.status(404).json({ error: 'Claim not found.' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  // ScheduleVet Email Logs & Manual/PDF Email Importer
+  app.get('/api/emails/logs', requireAuth, (_req, res) => {
+    res.json(listEmailSyncLogs());
+  });
+
+  app.post('/api/emails/parse-schedulevet', requireAuth, upload.single('file'), async (req, res) => {
+    try {
+      const textInput = typeof req.body?.emailText === 'string' ? req.body.emailText.trim() : '';
+      const sampleFile = typeof req.body?.sampleFile === 'string' ? req.body.sampleFile : '';
+      let pdfBuffer: Buffer | undefined;
+
+      if (req.file) {
+        pdfBuffer = req.file.buffer;
+      } else if (sampleFile && Object.hasOwn(SAMPLE_FILES, sampleFile)) {
+        pdfBuffer = fs.readFileSync(SAMPLE_FILES[sampleFile]);
+      }
+
+      if (!textInput && !pdfBuffer) {
+        res.status(400).json({ error: 'Provide either a ScheduleVet email PDF or pasted email text.' });
+        return;
+      }
+
+      let subject = 'New Skytherapist Appointment';
+      let sender = 'schedulevet@skytherapist.com';
+      let receivedAt = new Date().toISOString();
+      let entries = textInput ? parseScheduleVetTextDeterministic(textInput, 2026) : [];
+
+      if (entries.length === 0 || pdfBuffer) {
+        const aiResult = await parseScheduleVetEmailWithGemini({
+          text: textInput || undefined,
+          pdfBuffer,
+          referenceYear: 2026,
+        });
+        subject = aiResult.subject;
+        sender = aiResult.sender;
+        receivedAt = aiResult.receivedAt;
+        entries = aiResult.entries;
+      }
+
+      const importedAppointments = [];
+      const messageId = `import-${Date.now()}`;
+      for (const entry of entries) {
+        const patient = upsertPatient({
+          fullName: entry.patientName,
+          insurancePlan: 'TRICARE West',
+          referralFilename: entry.attachmentFilename || '',
+        });
+        const appt = createAppointment({
+          patientId: patient.id,
+          appointmentDate: entry.appointmentDate,
+          appointmentTime: '10:00',
+          serviceType: 'Psychotherapy (45 min)',
+          cptCode: '90834',
+          telehealth: true,
+          status: 'scheduled',
+          source: 'schedulevet_pdf',
+          emailMessageId: messageId,
+          attachmentFilename: entry.attachmentFilename || '',
+          attachmentUrl: patient.referralPdfUrl || '',
+          notes: `Parsed from ScheduleVet email (${subject})`,
+        });
+        importedAppointments.push(appt);
+      }
+
+      const log = recordEmailSyncLog({
+        provider: 'pdf_import',
+        messageId,
+        subject,
+        sender,
+        receivedAt,
+        patientsParsed: entries.length,
+        rawSummary: entries.map((e) => `${e.patientName} ${e.appointmentDateRaw}`).join(' · '),
+        attachmentNames: entries.map((e) => e.attachmentFilename).filter(Boolean),
+      });
+
+      res.json({ entries, appointments: importedAppointments, log });
+    } catch (err: any) {
+      console.error('ScheduleVet email parse failed:', err);
+      res.status(500).json({ error: err.message || 'Failed to parse ScheduleVet email.' });
+    }
+  });
+
+  // Live Gmail API ScheduleVet Inbox Sync
+  app.get('/api/gmail/schedulevet', requireAuth, async (req, res) => {
+    const gmailToken = String(req.headers['x-gmail-token'] || '').trim();
+    if (!gmailToken) {
+      res.status(401).json({ error: 'Gmail access token missing. Please click "Connect Gmail" to grant read-only access.' });
+      return;
+    }
+
+    const customQuery = typeof req.query.q === 'string' && req.query.q.trim()
+      ? req.query.q.trim()
+      : '(schedulevet OR skytherapist OR "Patient Referral" OR "New Skytherapist Appointment") has:attachment';
+
+    try {
+      const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
+      listUrl.searchParams.set('q', customQuery);
+      listUrl.searchParams.set('maxResults', '15');
+
+      const listRes = await fetch(listUrl.toString(), {
+        headers: { Authorization: `Bearer ${gmailToken}` },
+      });
+      if (!listRes.ok) {
+        const errBody = await listRes.text();
+        res.status(listRes.status).json({
+          error: listRes.status === 401
+            ? 'Gmail session expired. Please reconnect Gmail.'
+            : `Gmail API error (${listRes.status}): ${errBody.slice(0, 200)}`,
+        });
+        return;
+      }
+
+      const listJson = (await listRes.json()) as { messages?: Array<{ id: string; threadId: string }> };
+      const messageRefs = listJson.messages || [];
+
+      const messages: GmailScheduleVetMessage[] = [];
+      for (const ref of messageRefs.slice(0, 12)) {
+        const msgRes = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`,
+          { headers: { Authorization: `Bearer ${gmailToken}` } }
+        );
+        if (!msgRes.ok) continue;
+        const msg = (await msgRes.json()) as any;
+        const headers = msg.payload?.headers || [];
+        const subject = getHeaderValue(headers, 'Subject') || '(No Subject)';
+        const sender = getHeaderValue(headers, 'From');
+        const dateHeader = getHeaderValue(headers, 'Date');
+        const parsedYear = dateHeader && !Number.isNaN(Date.parse(dateHeader))
+          ? new Date(dateHeader).getFullYear()
+          : 2026;
+
+        const { bodyText, attachments } = extractGmailBodyAndAttachments(msg.payload);
+        const entries = parseScheduleVetTextDeterministic(bodyText, parsedYear);
+
+        messages.push({
+          messageId: msg.id,
+          threadId: msg.threadId,
+          subject,
+          sender,
+          receivedAt: dateHeader || new Date().toISOString(),
+          snippet: msg.snippet || '',
+          bodyText,
+          entries,
+          attachments,
+          alreadyImported: hasEmailBeenSynced(msg.id),
+        });
+      }
+
+      res.json({ messages });
+    } catch (err: any) {
+      console.error('Gmail sync error:', err);
+      res.status(500).json({ error: err.message || 'Failed to read Gmail messages.' });
+    }
+  });
+
+  // Import parsed appointments from a Gmail message into SQLite
+  app.post('/api/gmail/import-message', requireAuth, async (req, res) => {
+    try {
+      const { messageId, subject, sender, receivedAt, bodyText, attachments } = req.body || {};
+      if (!messageId) {
+        res.status(400).json({ error: 'messageId is required.' });
+        return;
+      }
+
+      const refYear = receivedAt && !Number.isNaN(Date.parse(receivedAt))
+        ? new Date(receivedAt).getFullYear()
+        : 2026;
+      let entries = parseScheduleVetTextDeterministic(String(bodyText || ''), refYear);
+      if (entries.length === 0 && bodyText) {
+        const ai = await parseScheduleVetEmailWithGemini({ text: String(bodyText), referenceYear: refYear });
+        entries = ai.entries;
+      }
+
+      const importedAppointments = [];
+      for (const entry of entries) {
+        const patient = upsertPatient({
+          fullName: entry.patientName,
+          insurancePlan: 'TRICARE West',
+          referralFilename: entry.attachmentFilename || '',
+        });
+        const appt = createAppointment({
+          patientId: patient.id,
+          appointmentDate: entry.appointmentDate,
+          appointmentTime: '10:00',
+          serviceType: 'Psychotherapy (45 min)',
+          cptCode: '90834',
+          telehealth: true,
+          status: 'scheduled',
+          source: 'schedulevet_gmail',
+          emailMessageId: String(messageId),
+          attachmentFilename: entry.attachmentFilename || '',
+          notes: `Imported from Gmail ScheduleVet email: ${subject || ''}`,
+        });
+        importedAppointments.push(appt);
+      }
+
+      const log = recordEmailSyncLog({
+        provider: 'gmail',
+        messageId: String(messageId),
+        subject: String(subject || 'ScheduleVet Appointment'),
+        sender: String(sender || ''),
+        receivedAt: String(receivedAt || new Date().toISOString()),
+        patientsParsed: entries.length,
+        rawSummary: entries.map((e) => `${e.patientName} ${e.appointmentDateRaw}`).join(' · '),
+        attachmentNames: Array.isArray(attachments) ? attachments.map((a: any) => String(a.filename || '')) : [],
+      });
+
+      res.json({ entries, appointments: importedAppointments, log });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to import Gmail ScheduleVet message.' });
+    }
+  });
+
+  // Stream a Gmail PDF attachment directly for previewing in SkyBill
+  app.get('/api/gmail/messages/:messageId/attachments/:attachmentId', requireAuth, async (req, res) => {
+    const gmailToken = String(req.headers['x-gmail-token'] || '').trim();
+    if (!gmailToken) {
+      res.status(401).json({ error: 'Gmail token required.' });
+      return;
+    }
+    const { messageId, attachmentId } = req.params;
+    const filename = typeof req.query.filename === 'string'
+      ? req.query.filename.replace(/[^a-zA-Z0-9._ -]/g, '_')
+      : 'referral.pdf';
+
+    try {
+      const attRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { headers: { Authorization: `Bearer ${gmailToken}` } }
+      );
+      if (!attRes.ok) {
+        res.status(attRes.status).json({ error: 'Failed to download Gmail attachment.' });
+        return;
+      }
+      const data = (await attRes.json()) as { data?: string };
+      if (!data.data) {
+        res.status(404).json({ error: 'Attachment data is empty.' });
+        return;
+      }
+      const buffer = decodeBase64Url(data.data);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+      res.send(buffer);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load attachment.' });
+    }
+  });
+
+  // Download a Gmail PDF attachment + extract TriWest Referral with Gemini AI -> SQLite
+  app.post('/api/gmail/messages/:messageId/attachments/:attachmentId/extract', requireAuth, async (req, res) => {
+    const gmailToken = String(req.headers['x-gmail-token'] || '').trim();
+    if (!gmailToken) {
+      res.status(401).json({ error: 'Gmail token required.' });
+      return;
+    }
+    const { messageId, attachmentId } = req.params;
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename : 'referral.pdf';
+
+    try {
+      const attRes = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { headers: { Authorization: `Bearer ${gmailToken}` } }
+      );
+      if (!attRes.ok) {
+        res.status(attRes.status).json({ error: 'Failed to download Gmail attachment.' });
+        return;
+      }
+      const data = (await attRes.json()) as { data?: string };
+      if (!data.data) {
+        res.status(404).json({ error: 'Attachment data is empty.' });
+        return;
+      }
+      const buffer = decodeBase64Url(data.data);
+      const saved = savePdfToUploads(buffer);
+      const parsed = await parseTriWestReferralPdf(buffer, filename);
+
+      const totalVisits = parsed.authorizedServices.reduce((sum, s) => {
+        if (s.codeLow === '90785') return sum;
+        return Math.max(sum, Number(s.qty || 0));
+      }, 0) || 1;
+
+      const patient = upsertPatient({
+        fullName: parsed.beneficiaryName || filename.replace(/\.pdf$/i, ''),
+        dob: parsed.dob,
+        phone: parsed.phone,
+        sponsorName: parsed.sponsorName,
+        sponsorSsnLast4: parsed.sponsorSsnLast4,
+        dodId: parsed.dodId,
+        dbnId: parsed.dbnId,
+        insurancePlan: parsed.insurancePlan || 'TRICARE West',
+        groupNumber: parsed.dmisCode ? `DMIS ${parsed.dmisCode}` : '',
+        primaryIcd10: parsed.primaryIcd10,
+        primaryDxDesc: parsed.primaryDxDesc,
+        clinicalNotes: parsed.clinicalNotes,
+        referralPdfUrl: saved.url,
+        referralFilename: filename,
+      });
+
+      const authorization = upsertAuthorization({
+        patientId: patient.id,
+        triwestRefNumber: parsed.triwestRefNumber,
+        utn: parsed.utn,
+        mtfOrderNumber: parsed.mtfOrderNumber,
+        dmisCode: parsed.dmisCode,
+        dmisName: parsed.dmisName,
+        requestingProvider: parsed.requestingProvider,
+        requestingNpi: parsed.requestingNpi,
+        mtfPhone: parsed.mtfPhone,
+        mtfFax: parsed.mtfFax,
+        validFrom: parsed.validFrom,
+        validTo: parsed.validTo,
+        location: parsed.location,
+        status: parsed.status || 'Approved',
+        visitType: parsed.visitType || 'EVALUATE AND TREAT',
+        authorizedServices: parsed.authorizedServices,
+        visitsAuthorized: totalVisits,
+        visitsUsed: 0,
+        sourcePdfUrl: saved.url,
+      });
+
+      res.json({ parsed, patient, authorization, savedUrl: saved.url });
+    } catch (err: any) {
+      console.error('Gmail attachment extraction error:', err);
+      res.status(500).json({ error: err.message || 'Failed to extract referral from Gmail attachment.' });
+    }
+  });
+
+  // Public auth provider discovery (non-sensitive configuration metadata only)
+  app.get('/api/auth/providers', (_req, res) => {
+    res.json({
+      google: true,
+      microsoftConfigured: Boolean(
+        process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
+      ),
+      microsoftCallbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
+    });
+  });
+
+  // Public Microsoft Sign-In URL generator (opens Microsoft authorize URL directly in popup)
+  app.get('/api/auth/microsoft/url', (_req, res) => {
+    const clientId = process.env.MICROSOFT_CLIENT_ID;
+    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET;
+    const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
+    if (!clientId || !clientSecret) {
+      res.status(400).json({
+        error:
+          'Microsoft Sign-In requires MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings > Secrets.',
+        callbackUrl: redirectUri,
+      });
+      return;
+    }
+
+    const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+    const state = crypto.randomBytes(24).toString('hex');
+    outlookStates.set(state, {
+      mode: 'signin',
+      redirectUri,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: 'openid profile email User.Read Mail.Read',
+      prompt: 'select_account',
+      state,
+    });
+
+    res.json({
+      url: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`,
+    });
+  });
+
+  // Exchange single-use code from Microsoft popup for signed SkyBill session token
+  app.post('/api/auth/microsoft/exchange', (req, res) => {
+    const exchangeCode = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode.trim() : '';
+    if (!exchangeCode) {
+      res.status(400).json({ error: 'Missing exchange code.' });
+      return;
+    }
+    const result = consumeMicrosoftExchangeCode(exchangeCode);
+    if (!result) {
+      res.status(401).json({ error: 'Invalid or expired Microsoft sign-in code. Please try again.' });
+      return;
+    }
+    res.json(result);
+  });
+
+  // Logout & revoke Microsoft session + Outlook token
+  app.post('/api/auth/microsoft/logout', requireAuth, (req: AuthRequest, res) => {
+    if (req.rawToken) {
+      revokeMicrosoftSession(req.rawToken);
+    }
+    if (req.user?.uid) {
+      outlookTokens.delete(req.user.uid);
+    }
+    res.json({ ok: true });
+  });
+
+  // Microsoft Outlook / Graph OAuth (3P Popup Flow per oauth-integration skill)
+  app.get('/api/outlook/status', requireAuth, (req: AuthRequest, res) => {
+    const uid = req.user!.uid;
+    const tokenInfo = outlookTokens.get(uid);
+    const connected = Boolean(tokenInfo && tokenInfo.expiresAt > Date.now());
+    res.json({
+      configured: Boolean(process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET),
+      connected,
+      accountEmail: connected ? tokenInfo?.accountEmail : undefined,
+      callbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
+    });
+  });
+
+  app.get('/api/outlook/auth-url', requireAuth, (req: AuthRequest, res) => {
+    const clientId = process.env.MICROSOFT_CLIENT_ID;
+    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      res.status(400).json({
+        error: 'Microsoft Outlook OAuth is not configured yet. Add MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings > Secrets.',
+        callbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
+      });
+      return;
+    }
+
+    const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+    const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
+    const state = crypto.randomBytes(24).toString('hex');
+    outlookStates.set(state, {
+      mode: 'connect',
+      uid: req.user!.uid,
+      redirectUri,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: 'openid profile email User.Read Mail.Read',
+      state,
+    });
+
+    res.json({
+      url: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`,
+    });
+  });
+
+  const handleOutlookCallback = async (req: express.Request, res: express.Response) => {
+    const errorParam = typeof req.query.error_description === 'string' ? req.query.error_description : '';
+    if (errorParam) {
+      res.status(400).send('Microsoft authorization was cancelled or denied. You may close this window.');
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const stateEntry = state ? outlookStates.get(state) : undefined;
+    if (!code || !stateEntry || stateEntry.expiresAt < Date.now()) {
+      res.status(400).send('Invalid or expired Microsoft authorization state. Close this window and retry.');
+      return;
+    }
+    outlookStates.delete(state);
+
+    try {
+      const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+      const tokenRes = await fetch(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: process.env.MICROSOFT_CLIENT_ID!,
+            client_secret: process.env.MICROSOFT_CLIENT_SECRET!,
+            code,
+            redirect_uri: stateEntry.redirectUri,
+            grant_type: 'authorization_code',
+            scope: 'openid profile email User.Read Mail.Read',
+          }),
+        }
+      );
+
+      if (!tokenRes.ok) {
+        res.status(502).send('Microsoft token exchange failed. Check client secret and redirect URI.');
+        return;
+      }
+
+      const tokenData = (await tokenRes.json()) as { access_token: string; expires_in?: number };
+      let msId = '';
+      let accountEmail = '';
+      let displayName = '';
+
+      const meRes = await fetch('https://graph.microsoft.com/v1.0/me', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      if (meRes.ok) {
+        const me = (await meRes.json()) as any;
+        msId = String(me.id || '');
+        accountEmail = String(me.mail || me.userPrincipalName || '');
+        displayName = String(me.displayName || accountEmail || 'Microsoft Clinician');
+      }
+
+      if (stateEntry.mode === 'signin') {
+        const uid = `ms:${msId || crypto.createHash('sha256').update(accountEmail || crypto.randomUUID()).digest('hex').slice(0, 24)}`;
+        outlookTokens.set(uid, {
+          accessToken: tokenData.access_token,
+          expiresAt: Date.now() + (Number(tokenData.expires_in || 3600) - 60) * 1000,
+          accountEmail,
+          displayName,
+        });
+
+        const { sessionToken, user } = createMicrosoftSession({
+          uid,
+          email: accountEmail,
+          name: displayName,
+        });
+        const exchangeCode = createMicrosoftExchangeCode(sessionToken, user);
+        const safeCode = JSON.stringify(exchangeCode);
+
+        res.send(`<!doctype html><html><body><script>
+          if (window.opener) {
+            window.opener.postMessage({ type: 'MICROSOFT_SIGNIN_CODE', exchangeCode: ${safeCode} }, '*');
+            window.close();
+          } else {
+            window.location.href = '/';
+          }
+        </script><p>Microsoft sign-in complete. You may close this window.</p></body></html>`);
+        return;
+      }
+
+      const targetUid = stateEntry.uid!;
+      outlookTokens.set(targetUid, {
+        accessToken: tokenData.access_token,
+        expiresAt: Date.now() + (Number(tokenData.expires_in || 3600) - 60) * 1000,
+        accountEmail,
+        displayName,
+      });
+
+      res.send(`<!doctype html><html><body><script>
+        if (window.opener) {
+          window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: 'outlook' }, '*');
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      </script><p>Outlook connected. You may close this window.</p></body></html>`);
+    } catch (err) {
+      console.error('Microsoft OAuth callback error:', err);
+      res.status(500).send('Failed to complete Microsoft authentication.');
+    }
+  };
+
+  app.get(
+    [
+      '/auth/outlook/callback',
+      '/auth/outlook/callback/',
+      '/auth/microsoft/callback',
+      '/auth/microsoft/callback/',
+    ],
+    handleOutlookCallback
+  );
+
+  app.get('/api/outlook/schedulevet', requireAuth, async (req: AuthRequest, res) => {
+    const tokenInfo = outlookTokens.get(req.user!.uid);
+    if (!tokenInfo || tokenInfo.expiresAt <= Date.now()) {
+      res.status(401).json({ error: 'Outlook is not connected. Click Connect Outlook first.' });
+      return;
+    }
+
+    try {
+      const graphUrl =
+        "https://graph.microsoft.com/v1.0/me/messages?$search=%22schedulevet%22&$top=12&$select=id,subject,from,receivedDateTime,bodyPreview,body,hasAttachments";
+      const graphRes = await fetch(graphUrl, {
+        headers: { Authorization: `Bearer ${tokenInfo.accessToken}` },
+      });
+      if (!graphRes.ok) {
+        res.status(graphRes.status).json({ error: 'Failed to read Outlook messages.' });
+        return;
+      }
+      const data = (await graphRes.json()) as { value?: any[] };
+      const messages: GmailScheduleVetMessage[] = [];
+
+      for (const m of data.value || []) {
+        const bodyText = String(m.body?.content || m.bodyPreview || '')
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/p>/gi, '\n')
+          .replace(/<[^>]+>/g, ' ');
+        const year = m.receivedDateTime ? new Date(m.receivedDateTime).getFullYear() : 2026;
+        const entries = parseScheduleVetTextDeterministic(bodyText, year);
+
+        let attachments: GmailAttachmentMeta[] = [];
+        if (m.hasAttachments) {
+          const attRes = await fetch(
+            `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(m.id)}/attachments?$select=id,name,contentType,size`,
+            { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` } }
+          );
+          if (attRes.ok) {
+            const attJson = (await attRes.json()) as { value?: any[] };
+            attachments = (attJson.value || [])
+              .filter((a) => String(a.name || '').toLowerCase().endsWith('.pdf'))
+              .map((a) => ({
+                filename: a.name,
+                attachmentId: a.id,
+                mimeType: a.contentType || 'application/pdf',
+                size: Number(a.size || 0),
+              }));
+          }
+        }
+
+        messages.push({
+          messageId: m.id,
+          threadId: m.id,
+          subject: m.subject || '(No Subject)',
+          sender: m.from?.emailAddress?.address || '',
+          receivedAt: m.receivedDateTime || new Date().toISOString(),
+          snippet: m.bodyPreview || '',
+          bodyText,
+          entries,
+          attachments,
+          alreadyImported: hasEmailBeenSynced(m.id),
+        });
+      }
+
+      res.json({ messages });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Outlook sync error.' });
+    }
+  });
+
+  // Stream an Outlook PDF attachment directly for in-app preview
+  app.get('/api/outlook/messages/:messageId/attachments/:attachmentId', requireAuth, async (req: AuthRequest, res) => {
+    const tokenInfo = outlookTokens.get(req.user!.uid);
+    if (!tokenInfo || tokenInfo.expiresAt <= Date.now()) {
+      res.status(401).json({ error: 'Outlook session expired. Please reconnect Outlook.' });
+      return;
+    }
+    const { messageId, attachmentId } = req.params;
+    const filename = typeof req.query.filename === 'string'
+      ? req.query.filename.replace(/[^a-zA-Z0-9._ -]/g, '_')
+      : 'referral.pdf';
+
+    try {
+      const attRes = await fetch(
+        `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` } }
+      );
+      if (!attRes.ok) {
+        res.status(attRes.status).json({ error: 'Failed to download Outlook attachment.' });
+        return;
+      }
+      const data = (await attRes.json()) as { contentBytes?: string };
+      if (!data.contentBytes) {
+        res.status(404).json({ error: 'Attachment content is empty.' });
+        return;
+      }
+      const buffer = Buffer.from(data.contentBytes, 'base64');
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+      res.send(buffer);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Failed to load Outlook attachment.' });
+    }
+  });
+
+  // Extract TriWest Referral PDF from an Outlook attachment using Gemini AI
+  app.post('/api/outlook/messages/:messageId/attachments/:attachmentId/extract', requireAuth, async (req: AuthRequest, res) => {
+    const tokenInfo = outlookTokens.get(req.user!.uid);
+    if (!tokenInfo || tokenInfo.expiresAt <= Date.now()) {
+      res.status(401).json({ error: 'Outlook session expired. Please reconnect Outlook.' });
+      return;
+    }
+    const { messageId, attachmentId } = req.params;
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename : 'referral.pdf';
+
+    try {
+      const attRes = await fetch(
+        `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { headers: { Authorization: `Bearer ${tokenInfo.accessToken}` } }
+      );
+      if (!attRes.ok) {
+        res.status(attRes.status).json({ error: 'Failed to download Outlook attachment.' });
+        return;
+      }
+      const data = (await attRes.json()) as { contentBytes?: string };
+      if (!data.contentBytes) {
+        res.status(404).json({ error: 'Attachment content is empty.' });
+        return;
+      }
+      const buffer = Buffer.from(data.contentBytes, 'base64');
+      const saved = savePdfToUploads(buffer);
+      const parsed = await parseTriWestReferralPdf(buffer, filename);
+
+      const totalVisits = parsed.authorizedServices.reduce((sum, s) => {
+        if (s.codeLow === '90785') return sum;
+        return Math.max(sum, Number(s.qty || 0));
+      }, 0) || 1;
+
+      const patient = upsertPatient({
+        fullName: parsed.beneficiaryName || filename.replace(/\.pdf$/i, ''),
+        dob: parsed.dob,
+        phone: parsed.phone,
+        sponsorName: parsed.sponsorName,
+        sponsorSsnLast4: parsed.sponsorSsnLast4,
+        dodId: parsed.dodId,
+        dbnId: parsed.dbnId,
+        insurancePlan: parsed.insurancePlan || 'TRICARE West',
+        groupNumber: parsed.dmisCode ? `DMIS ${parsed.dmisCode}` : '',
+        primaryIcd10: parsed.primaryIcd10,
+        primaryDxDesc: parsed.primaryDxDesc,
+        clinicalNotes: parsed.clinicalNotes,
+        referralPdfUrl: saved.url,
+        referralFilename: filename,
+      });
+
+      const authorization = upsertAuthorization({
+        patientId: patient.id,
+        triwestRefNumber: parsed.triwestRefNumber,
+        utn: parsed.utn,
+        mtfOrderNumber: parsed.mtfOrderNumber,
+        dmisCode: parsed.dmisCode,
+        dmisName: parsed.dmisName,
+        requestingProvider: parsed.requestingProvider,
+        requestingNpi: parsed.requestingNpi,
+        mtfPhone: parsed.mtfPhone,
+        mtfFax: parsed.mtfFax,
+        validFrom: parsed.validFrom,
+        validTo: parsed.validTo,
+        location: parsed.location,
+        status: parsed.status || 'Approved',
+        visitType: parsed.visitType || 'EVALUATE AND TREAT',
+        authorizedServices: parsed.authorizedServices,
+        visitsAuthorized: totalVisits,
+        visitsUsed: 0,
+        sourcePdfUrl: saved.url,
+      });
+
+      res.json({ parsed, patient, authorization, savedUrl: saved.url });
+    } catch (err: any) {
+      console.error('Outlook attachment extraction error:', err);
+      res.status(500).json({ error: err.message || 'Failed to extract referral from Outlook attachment.' });
+    }
+  });
+
+  // Google Voice Call / SMS Communication Logs
+  app.get('/api/communications', requireAuth, (req, res) => {
+    const patientId = req.query.patientId ? Number(req.query.patientId) : undefined;
+    res.json(listCommunications(patientId && Number.isInteger(patientId) ? patientId : undefined));
+  });
+
+  app.post('/api/communications', requireAuth, (req, res) => {
+    const body = req.body || {};
+    const patientId = Number(body.patientId);
+    if (!Number.isInteger(patientId) || !body.phoneNumber) {
+      res.status(400).json({ error: 'Patient ID and phone number are required.' });
+      return;
+    }
+    const log = recordCommunication({
+      patientId,
+      appointmentId: body.appointmentId ? Number(body.appointmentId) : null,
+      channel: body.channel === 'voice_call' ? 'voice_call' : 'sms',
+      phoneNumber: String(body.phoneNumber),
+      messageBody: String(body.messageBody || ''),
+      status: body.status || 'launched_gv',
+    });
+    res.status(201).json(log);
+  });
+
+  // Multer error handler
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof multer.MulterError || err?.message === 'Only PDF files are accepted.') {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    next(err);
+  });
+
+  // Frontend serving (Vite middleware in dev, dist in prod)
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SkyBill server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+createApp().catch((err) => {
+  console.error('Failed to start SkyBill server:', err);
+  process.exit(1);
+});

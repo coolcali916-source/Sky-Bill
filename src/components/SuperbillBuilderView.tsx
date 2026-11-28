@@ -1,0 +1,923 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Plus,
+  Printer,
+  Save,
+  Trash2,
+} from 'lucide-react';
+import { apiDownloadFile, apiJson } from '../lib/api.ts';
+import type {
+  Appointment,
+  Authorization,
+  Claim,
+  ClaimLineItem,
+  Patient,
+  ProviderSettings,
+  RateSheetEntry,
+} from '../types/skybill.ts';
+
+interface SuperbillBuilderViewProps {
+  claims: Claim[];
+  patients: Patient[];
+  authorizations: Authorization[];
+  rates: RateSheetEntry[];
+  settings: ProviderSettings | null;
+  initialClaimId: number | null;
+  draftSeed: { patientId: number; appointment?: Appointment; authorization?: Authorization } | null;
+  onClearDraftSeed: () => void;
+  onRefreshAll: () => Promise<void>;
+  onPreviewPdf: (opts: { title: string; subtitle?: string; url: string; requiresAuth?: boolean; filename?: string }) => void;
+  onNotify: (msg: string, tone?: 'success' | 'error') => void;
+}
+
+function formatUsDate(isoDate?: string): string {
+  if (!isoDate) {
+    const d = new Date();
+    return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}/${d.getFullYear()}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+    const [y, m, d] = isoDate.split('-');
+    return `${m}/${d}/${y}`;
+  }
+  return isoDate;
+}
+
+function computeLinePricing(
+  cptCode: string,
+  track: 'therapy_65' | 'med_mgmt_60',
+  rateMap: Map<string, RateSheetEntry>,
+  therapyHourlyRate: number,
+  medMgmtPercent: number
+) {
+  const entry = rateMap.get(cptCode);
+  if (track === 'therapy_65') {
+    const charge = cptCode === '90785' ? 15.0 : therapyHourlyRate;
+    return {
+      cmsRate: entry?.cmsNonFacilityFee ?? charge,
+      chargeAmount: charge,
+      payoutAmount: charge,
+      description: entry?.description || `Therapy Session (${cptCode}) — $${therapyHourlyRate}/hr`,
+    };
+  }
+  const cmsFee = entry?.cmsNonFacilityFee ?? 97.96;
+  const payout = Math.round(cmsFee * (medMgmtPercent / 100) * 100) / 100;
+  return {
+    cmsRate: cmsFee,
+    chargeAmount: cmsFee,
+    payoutAmount: payout,
+    description: entry?.description || `TRICARE Med Management (${cptCode})`,
+  };
+}
+
+export function SuperbillBuilderView({
+  claims,
+  patients,
+  authorizations,
+  rates,
+  settings,
+  initialClaimId,
+  draftSeed,
+  onClearDraftSeed,
+  onRefreshAll,
+  onPreviewPdf,
+  onNotify,
+}: SuperbillBuilderViewProps) {
+  const rateMap = useMemo(() => new Map(rates.map((r) => [r.cptCode, r])), [rates]);
+  const therapyRate = settings?.therapyHourlyRate ?? 65;
+  const medMgmtPct = settings?.medMgmtPayoutPercent ?? 60;
+
+  const [selectedId, setSelectedId] = useState<number | 'new'>(
+    initialClaimId ?? claims[0]?.id ?? 'new'
+  );
+  const [saving, setSaving] = useState(false);
+  const [syncingPortal, setSyncingPortal] = useState(false);
+  const [copiedPacket, setCopiedPacket] = useState(false);
+
+  // Editable form state
+  const [patientId, setPatientId] = useState<number>(patients[0]?.id || 0);
+  const [authorizationId, setAuthorizationId] = useState<number | null>(null);
+  const [rateTrack, setRateTrack] = useState<'therapy_65' | 'med_mgmt_60'>('therapy_65');
+  const [groupNumber, setGroupNumber] = useState('');
+  const [authNumber, setAuthNumber] = useState('');
+  const [primaryIcd10, setPrimaryIcd10] = useState('');
+  const [secondaryIcd10, setSecondaryIcd10] = useState('');
+  const [additionalIcd101, setAdditionalIcd101] = useState('');
+  const [additionalIcd102, setAdditionalIcd102] = useState('');
+  const [treatmentProgress, setTreatmentProgress] = useState('');
+  const [providerSignature, setProviderSignature] = useState(
+    settings?.renderingProviderName || 'Dr. Jason Smith, PsyD'
+  );
+  const [certificationDate, setCertificationDate] = useState(formatUsDate());
+  const [notes, setNotes] = useState('');
+  const [status, setStatus] = useState<Claim['status']>('ready');
+  const [portalClaimRef, setPortalClaimRef] = useState('');
+  const [portalSyncStatus, setPortalSyncStatus] = useState<Claim['portalSyncStatus']>('not_synced');
+  const [lineItems, setLineItems] = useState<ClaimLineItem[]>([]);
+
+  const loadExistingClaim = (claim: Claim) => {
+    setSelectedId(claim.id);
+    setPatientId(claim.patientId);
+    setAuthorizationId(claim.authorizationId);
+    setRateTrack(claim.rateTrack);
+    setGroupNumber(claim.groupNumber);
+    setAuthNumber(claim.authNumber);
+    setPrimaryIcd10(claim.primaryIcd10);
+    setSecondaryIcd10(claim.secondaryIcd10);
+    setAdditionalIcd101(claim.additionalIcd101);
+    setAdditionalIcd102(claim.additionalIcd102);
+    setTreatmentProgress(claim.treatmentProgress);
+    setProviderSignature(claim.providerSignature || settings?.renderingProviderName || 'Dr. Jason Smith, PsyD');
+    setCertificationDate(claim.certificationDate || formatUsDate());
+    setNotes(claim.notes);
+    setStatus(claim.status);
+    setPortalClaimRef(claim.portalClaimRef);
+    setPortalSyncStatus(claim.portalSyncStatus);
+    setLineItems(claim.lineItems.length > 0 ? claim.lineItems : []);
+  };
+
+  const initNewClaim = (pid: number, appt?: Appointment, auth?: Authorization) => {
+    const p = patients.find((x) => x.id === pid) || patients[0];
+    const resolvedAuth = auth || authorizations.find((a) => a.patientId === p?.id) || null;
+    const track = settings?.defaultRateTrack || 'therapy_65';
+    const cpt = appt?.cptCode || '90834';
+    const pricing = computeLinePricing(cpt, track, rateMap, therapyRate, medMgmtPct);
+
+    setSelectedId('new');
+    setPatientId(p?.id || 0);
+    setAuthorizationId(resolvedAuth?.id ?? null);
+    setRateTrack(track);
+    setGroupNumber(p?.groupNumber || (resolvedAuth?.dmisCode ? `DMIS ${resolvedAuth.dmisCode}` : ''));
+    setAuthNumber(resolvedAuth?.triwestRefNumber || '');
+    setPrimaryIcd10(p?.primaryIcd10 || '');
+    setSecondaryIcd10(p?.secondaryIcd10 || '');
+    setAdditionalIcd101('');
+    setAdditionalIcd102('');
+    setTreatmentProgress(
+      `Completed telehealth behavioral health session (${cpt}). Reviewed clinical symptoms, coping progress, and updated treatment plan goals under TriWest authorization.`
+    );
+    setProviderSignature(settings?.renderingProviderName || 'Dr. Jason Smith, PsyD');
+    setCertificationDate(formatUsDate(appt?.appointmentDate));
+    setNotes(resolvedAuth?.utn ? `UTN: ${resolvedAuth.utn}` : '');
+    setStatus('ready');
+    setPortalClaimRef('');
+    setPortalSyncStatus('not_synced');
+    setLineItems([
+      {
+        appointmentId: appt?.id ?? null,
+        serviceDate: formatUsDate(appt?.appointmentDate),
+        cptCode: cpt,
+        modifier: appt?.telehealth === false ? '' : '95',
+        dxPointer: 'A',
+        cmsRate: pricing.cmsRate,
+        chargeAmount: pricing.chargeAmount,
+        payoutAmount: pricing.payoutAmount,
+        telehealth: appt?.telehealth !== false,
+        units: 1,
+        description: pricing.description,
+      },
+    ]);
+  };
+
+  useEffect(() => {
+    if (draftSeed) {
+      initNewClaim(draftSeed.patientId, draftSeed.appointment, draftSeed.authorization);
+      onClearDraftSeed();
+      return;
+    }
+    if (initialClaimId) {
+      const found = claims.find((c) => c.id === initialClaimId);
+      if (found) loadExistingClaim(found);
+    } else if (selectedId !== 'new') {
+      const found = claims.find((c) => c.id === selectedId);
+      if (found) loadExistingClaim(found);
+      else if (claims[0]) loadExistingClaim(claims[0]);
+      else if (patients[0]) initNewClaim(patients[0].id);
+    }
+  }, [initialClaimId, draftSeed]);
+
+  const handlePatientSelect = (nextPid: number) => {
+    setPatientId(nextPid);
+    const p = patients.find((x) => x.id === nextPid);
+    const a = authorizations.find((x) => x.patientId === nextPid);
+    if (p) {
+      setGroupNumber(p.groupNumber || (a?.dmisCode ? `DMIS ${a.dmisCode}` : ''));
+      setPrimaryIcd10(p.primaryIcd10 || '');
+      setSecondaryIcd10(p.secondaryIcd10 || '');
+    }
+    if (a) {
+      setAuthorizationId(a.id);
+      setAuthNumber(a.triwestRefNumber || '');
+      if (a.utn) setNotes(`UTN: ${a.utn}`);
+    } else {
+      setAuthorizationId(null);
+      setAuthNumber('');
+    }
+  };
+
+  const handleRateTrackSwitch = (nextTrack: 'therapy_65' | 'med_mgmt_60') => {
+    setRateTrack(nextTrack);
+    setLineItems((prev) =>
+      prev.map((li) => {
+        const pricing = computeLinePricing(li.cptCode, nextTrack, rateMap, therapyRate, medMgmtPct);
+        return {
+          ...li,
+          cmsRate: pricing.cmsRate,
+          chargeAmount: pricing.chargeAmount,
+          payoutAmount: pricing.payoutAmount,
+          description: pricing.description,
+        };
+      })
+    );
+  };
+
+  const updateLineItem = (idx: number, patch: Partial<ClaimLineItem>) => {
+    setLineItems((prev) =>
+      prev.map((li, i) => {
+        if (i !== idx) return li;
+        const next = { ...li, ...patch };
+        if (patch.cptCode && patch.cptCode !== li.cptCode) {
+          const pricing = computeLinePricing(patch.cptCode, rateTrack, rateMap, therapyRate, medMgmtPct);
+          next.cmsRate = pricing.cmsRate;
+          next.chargeAmount = pricing.chargeAmount;
+          next.payoutAmount = pricing.payoutAmount;
+          next.description = pricing.description;
+        }
+        return next;
+      })
+    );
+  };
+
+  const addLineItem = () => {
+    if (lineItems.length >= 8) {
+      onNotify('The official Tricare West Claim Superbill supports up to 8 procedure rows.', 'error');
+      return;
+    }
+    const defaultCpt = rateTrack === 'med_mgmt_60' ? '99214' : '90834';
+    const pricing = computeLinePricing(defaultCpt, rateTrack, rateMap, therapyRate, medMgmtPct);
+    setLineItems((prev) => [
+      ...prev,
+      {
+        serviceDate: formatUsDate(),
+        cptCode: defaultCpt,
+        modifier: '95',
+        dxPointer: 'A',
+        cmsRate: pricing.cmsRate,
+        chargeAmount: pricing.chargeAmount,
+        payoutAmount: pricing.payoutAmount,
+        telehealth: true,
+        units: 1,
+        description: pricing.description,
+      },
+    ]);
+  };
+
+  const removeLineItem = (idx: number) => {
+    setLineItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const totalBilled = useMemo(
+    () => lineItems.reduce((s, li) => s + Number(li.chargeAmount || 0) * Number(li.units || 1), 0),
+    [lineItems]
+  );
+  const estimatedPayout = useMemo(
+    () => lineItems.reduce((s, li) => s + Number(li.payoutAmount || 0) * Number(li.units || 1), 0),
+    [lineItems]
+  );
+
+  const activePatient = patients.find((p) => p.id === patientId);
+  const activeClaimRecord = typeof selectedId === 'number' ? claims.find((c) => c.id === selectedId) : null;
+
+  const handleSaveClaim = async (): Promise<Claim | null> => {
+    if (!patientId) {
+      onNotify('Select a patient before saving the Superbill.', 'error');
+      return null;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        patientId,
+        authorizationId,
+        rateTrack,
+        renderingProvider: settings?.renderingProviderName || 'Dr. Jason Smith, PsyD',
+        practiceName: settings?.practiceName || 'Sky Therapist MSO LLC',
+        npi: settings?.npi || '1689363368',
+        tin: settings?.tin || '923614318',
+        providerAddress: settings?.address || '5960 South Land Park Drive, Sacramento, CA 95822',
+        providerPhone: settings?.phone || '463-666-0887',
+        groupNumber,
+        authNumber,
+        primaryIcd10,
+        secondaryIcd10,
+        additionalIcd101,
+        additionalIcd102,
+        treatmentProgress,
+        providerSignature,
+        certificationDate,
+        notes,
+        status,
+        portalSyncStatus,
+        portalClaimRef,
+        lineItems,
+      };
+
+      const saved =
+        typeof selectedId === 'number'
+          ? await apiJson<Claim>(`/api/claims/${selectedId}`, {
+              method: 'PUT',
+              body: JSON.stringify(payload),
+            })
+          : await apiJson<Claim>('/api/claims', {
+              method: 'POST',
+              body: JSON.stringify(payload),
+            });
+
+      setSelectedId(saved.id);
+      await onRefreshAll();
+      onNotify(`Saved Superbill ${saved.claimNumber} to SQLite.`, 'success');
+      return saved;
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save Superbill.', 'error');
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePreviewSuperbillPdf = async () => {
+    const saved = await handleSaveClaim();
+    if (!saved) return;
+    onPreviewPdf({
+      title: `${saved.claimNumber} — Tricare West CLAIM SUPERBILL`,
+      subtitle: `${saved.patientName} · Auth ${saved.authNumber || '—'} · Print-Ready Official AcroForm`,
+      url: `/api/claims/${saved.id}/pdf`,
+      requiresAuth: true,
+      filename: `${saved.claimNumber}-${(saved.patientName || 'Superbill').replace(/\s+/g, '_')}.pdf`,
+    });
+  };
+
+  const handleDownloadSuperbillPdf = async () => {
+    const saved = await handleSaveClaim();
+    if (!saved) return;
+    try {
+      await apiDownloadFile(
+        `/api/claims/${saved.id}/pdf?download=1`,
+        `${saved.claimNumber}-${(saved.patientName || 'Superbill').replace(/\s+/g, '_')}.pdf`
+      );
+      onNotify(`Exported print-ready Superbill PDF (${saved.claimNumber}).`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'PDF download failed.', 'error');
+    }
+  };
+
+  const handleMarkPortalSynced = async () => {
+    const saved = await handleSaveClaim();
+    if (!saved) return;
+    setSyncingPortal(true);
+    try {
+      const updated = await apiJson<Claim>(`/api/portal/claims/${saved.id}/sync`, {
+        method: 'POST',
+        body: JSON.stringify({
+          portalSyncStatus: 'synced',
+          portalClaimRef: portalClaimRef || `SKY-${saved.claimNumber}`,
+          claimStatus: 'submitted',
+        }),
+      });
+      loadExistingClaim(updated);
+      await onRefreshAll();
+      onNotify(`Marked ${updated.claimNumber} synced with portal.skytherapist.io.`, 'success');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update portal sync.', 'error');
+    } finally {
+      setSyncingPortal(false);
+    }
+  };
+
+  const handleCopyPortalPacket = async () => {
+    const packet = [
+      `SkyTherapist Portal Claim Packet (${activeClaimRecord?.claimNumber || 'Draft'})`,
+      `Provider: ${settings?.renderingProviderName} | Practice: ${settings?.practiceName}`,
+      `NPI: ${settings?.npi} | TIN: ${settings?.tin} | Phone: ${settings?.phone}`,
+      `Patient: ${activePatient?.fullName || ''} | DOB: ${activePatient?.dob || ''} | DBN: ${activePatient?.dbnId || ''}`,
+      `Insurance: ${activePatient?.insurancePlan || 'TRICARE West'} | Group: ${groupNumber} | Auth #: ${authNumber}`,
+      `ICD-10: ${[primaryIcd10, secondaryIcd10, additionalIcd101, additionalIcd102].filter(Boolean).join(', ')}`,
+      `Procedures:`,
+      ...lineItems.map(
+        (li) =>
+          `  - ${li.serviceDate} | CPT ${li.cptCode} | Mod ${li.modifier || '-'} | Dx ${li.dxPointer} | Charge $${li.chargeAmount.toFixed(2)} | Telehealth: ${li.telehealth ? 'Yes' : 'No'}`
+      ),
+      `Total Billed: $${totalBilled.toFixed(2)} | Est. Payout (${rateTrack === 'med_mgmt_60' ? '60% CMS' : '$65/hr Therapy'}): $${estimatedPayout.toFixed(2)}`,
+      `Progress Notes: ${treatmentProgress}`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(packet);
+      setCopiedPacket(true);
+      setTimeout(() => setCopiedPacket(false), 2000);
+      onNotify('Copied portal claim packet to clipboard for portal.skytherapist.io.', 'success');
+    } catch {
+      onNotify('Clipboard copy blocked.', 'error');
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Left Saved Claims Rail */}
+      <aside className="lg:col-span-3 bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-slate-200 flex items-center justify-between">
+          <span className="font-display text-sm font-semibold text-slate-900">
+            Superbills ({claims.length})
+          </span>
+          <button
+            type="button"
+            onClick={() => patients[0] && initNewClaim(patients[0].id)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#0369A1] rounded hover:bg-[#075985]"
+          >
+            <Plus className="w-3 h-3" />
+            New
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-200 max-h-[680px] overflow-y-auto">
+          {claims.map((c) => {
+            const active = selectedId === c.id;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => loadExistingClaim(c)}
+                className={`w-full text-left px-4 py-3 transition-colors block ${
+                  active ? 'bg-sky-50/70' : 'hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`font-mono text-xs font-semibold ${active ? 'text-[#0369A1]' : 'text-slate-900'}`}>
+                    {c.claimNumber}
+                  </span>
+                  <span className="font-mono text-xs font-medium text-emerald-700 tabular-nums">
+                    ${c.estimatedPayout.toFixed(2)}
+                  </span>
+                </div>
+                <div className="text-xs font-medium text-slate-800 truncate mt-0.5">
+                  {c.patientName}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
+                  <span className="capitalize">{c.status}</span>
+                  <span>·</span>
+                  <span>{c.rateTrack === 'med_mgmt_60' ? '60% CMS' : '$65/hr'}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Main Official Tricare West Claim Superbill Editor */}
+      <section className="lg:col-span-9 bg-white border border-slate-200 rounded-lg overflow-hidden">
+        {/* Top Action Bar */}
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-lg font-bold text-slate-900">
+              Tricare West CLAIM SUPERBILL {activeClaimRecord ? `— ${activeClaimRecord.claimNumber}` : '— New Draft'}
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Auto-fills every AcroForm field on the official Sky Therapist MSO LLC Superbill PDF.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveClaim()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {saving ? 'Saving...' : 'Save Claim'}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handlePreviewSuperbillPdf()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Preview & Print PDF
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleDownloadSuperbillPdf()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#0369A1] rounded hover:bg-[#075985] whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Superbill PDF
+            </button>
+          </div>
+        </div>
+
+        <div className="p-6 space-y-6">
+          {/* Practice Header Readout */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-4 bg-slate-50 border border-slate-200 rounded-md text-xs">
+            <div>
+              <span className="text-slate-500 block">Rendering Provider</span>
+              <span className="font-medium text-slate-900">{settings?.renderingProviderName}</span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">Practice / TIN</span>
+              <span className="font-medium text-slate-900">
+                {settings?.practiceName} · <span className="font-mono">{settings?.tin}</span>
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">NPI / Phone</span>
+              <span className="font-mono text-slate-900 tabular-nums">
+                {settings?.npi} · {settings?.phone}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">Billing Track (Sept 2026 Sheet)</span>
+              <div className="mt-1 inline-flex items-center gap-1 p-0.5 bg-white border border-slate-300 rounded">
+                <button
+                  type="button"
+                  onClick={() => handleRateTrackSwitch('therapy_65')}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded ${
+                    rateTrack === 'therapy_65' ? 'bg-[#0369A1] text-white' : 'text-slate-600'
+                  }`}
+                >
+                  Therapy $65/hr
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRateTrackSwitch('med_mgmt_60')}
+                  className={`px-2 py-0.5 text-[11px] font-medium rounded ${
+                    rateTrack === 'med_mgmt_60' ? 'bg-[#0369A1] text-white' : 'text-slate-600'
+                  }`}
+                >
+                  Med Mgmt 60% CMS
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Patient & Authorization Fields */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Patient Name
+              </label>
+              <select
+                value={patientId}
+                onChange={(e) => handlePatientSelect(Number(e.target.value))}
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+              >
+                {patients.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.fullName} {p.dbnId ? `(DBN ${p.dbnId})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Group #
+              </label>
+              <input
+                value={groupNumber}
+                onChange={(e) => setGroupNumber(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                placeholder="DMIS 0014"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Authorization #
+              </label>
+              <input
+                value={authNumber}
+                onChange={(e) => setAuthNumber(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                placeholder="0012930121"
+              />
+            </div>
+          </div>
+
+          {activePatient && (
+            <div className="text-xs text-slate-600 font-mono tabular-nums flex flex-wrap gap-x-4 gap-y-1">
+              <span>DOB: {activePatient.dob || '—'}</span>
+              <span>·</span>
+              <span className="font-sans">Insurance: {activePatient.insurancePlan || 'TRICARE West'}</span>
+              <span>·</span>
+              <span>DBN: {activePatient.dbnId || '—'}</span>
+              {activePatient.sponsorSsnLast4 && (
+                <>
+                  <span>·</span>
+                  <span>Sponsor SSN: {activePatient.sponsorSsnLast4}</span>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Diagnosis Codes */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-4 border-t border-slate-200">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Primary ICD-10 (A)
+              </label>
+              <input
+                value={primaryIcd10}
+                onChange={(e) => setPrimaryIcd10(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+                placeholder="R45.82"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Secondary ICD-10 (B)
+              </label>
+              <input
+                value={secondaryIcd10}
+                onChange={(e) => setSecondaryIcd10(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+                placeholder="F41.1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Additional ICD-10 (C)
+              </label>
+              <input
+                value={additionalIcd101}
+                onChange={(e) => setAdditionalIcd101(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Additional ICD-10 (D)
+              </label>
+              <input
+                value={additionalIcd102}
+                onChange={(e) => setAdditionalIcd102(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+              />
+            </div>
+          </div>
+
+          {/* Procedure Details Table */}
+          <div className="pt-4 border-t border-slate-200 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900">
+                  Procedure Details ({lineItems.length} / 8 rows)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Selecting a CPT code auto-fills September 2026 TRICARE charges & provider payout.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addLineItem}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#0369A1] bg-white border border-slate-300 rounded hover:bg-slate-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Procedure Line
+              </button>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-md">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <th className="py-2 px-3">Date</th>
+                    <th className="py-2 px-3">CPT / HCPCS</th>
+                    <th className="py-2 px-3">Mod</th>
+                    <th className="py-2 px-3">Dx Ptr</th>
+                    <th className="py-2 px-3 text-right">Billed ($)</th>
+                    <th className="py-2 px-3 text-right">Est. Payout ($)</th>
+                    <th className="py-2 px-3">Telehealth</th>
+                    <th className="py-2 px-2"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {lineItems.map((li, idx) => (
+                    <tr key={idx}>
+                      <td className="py-2 px-2">
+                        <input
+                          value={li.serviceDate}
+                          onChange={(e) => updateLineItem(idx, { serviceDate: e.target.value })}
+                          className="w-24 px-2 py-1 font-mono border border-slate-300 rounded"
+                          placeholder="10/21/2026"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <select
+                          value={li.cptCode}
+                          onChange={(e) => updateLineItem(idx, { cptCode: e.target.value })}
+                          className="w-56 px-2 py-1 font-mono border border-slate-300 rounded bg-white"
+                        >
+                          {rates.map((r) => (
+                            <option key={r.cptCode} value={r.cptCode}>
+                              {r.cptCode} — {r.description.slice(0, 34)} (${r.cmsNonFacilityFee.toFixed(2)})
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          value={li.modifier}
+                          onChange={(e) => updateLineItem(idx, { modifier: e.target.value })}
+                          className="w-14 px-2 py-1 font-mono border border-slate-300 rounded"
+                          placeholder="95"
+                        />
+                      </td>
+                      <td className="py-2 px-2">
+                        <input
+                          value={li.dxPointer}
+                          onChange={(e) => updateLineItem(idx, { dxPointer: e.target.value })}
+                          className="w-12 px-2 py-1 font-mono border border-slate-300 rounded"
+                          placeholder="A"
+                        />
+                      </td>
+                      <td className="py-2 px-2 text-right">
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={li.chargeAmount}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            const nextPayout =
+                              rateTrack === 'med_mgmt_60'
+                                ? Math.round(val * (medMgmtPct / 100) * 100) / 100
+                                : val;
+                            updateLineItem(idx, { chargeAmount: val, payoutAmount: nextPayout });
+                          }}
+                          className="w-24 px-2 py-1 text-right font-mono tabular-nums border border-slate-300 rounded"
+                        />
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono font-medium text-emerald-700 tabular-nums">
+                        ${Number(li.payoutAmount || 0).toFixed(2)}
+                      </td>
+                      <td className="py-2 px-3">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={li.telehealth}
+                            onChange={(e) =>
+                              updateLineItem(idx, {
+                                telehealth: e.target.checked,
+                                modifier: e.target.checked ? li.modifier || '95' : '',
+                              })
+                            }
+                          />
+                          <span>{li.telehealth ? 'Yes' : 'No'}</span>
+                        </label>
+                      </td>
+                      <td className="py-2 px-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => removeLineItem(idx)}
+                          aria-label="Remove line"
+                          className="p-1 text-slate-400 hover:text-red-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-slate-50 border-t border-slate-200 font-mono text-xs">
+                    <td colSpan={4} className="py-2.5 px-3 font-sans font-medium text-slate-700">
+                      Superbill Totals ({rateTrack === 'med_mgmt_60' ? 'Med Management 60% of CMS' : 'Therapy Flat $65/hr'})
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-semibold text-slate-900 tabular-nums">
+                      ${totalBilled.toFixed(2)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-semibold text-emerald-700 tabular-nums">
+                      ${estimatedPayout.toFixed(2)}
+                    </td>
+                    <td colSpan={2} />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </div>
+
+          {/* Treatment Progress & Certification */}
+          <div className="space-y-4 pt-4 border-t border-slate-200">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Treatment Progress and Treatment Plan Changes (Auto-wraps cleanly across all 6 Superbill PDF lines)
+              </label>
+              <textarea
+                rows={4}
+                value={treatmentProgress}
+                onChange={(e) => setTreatmentProgress(e.target.value)}
+                className="w-full px-3 py-2 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0369A1] leading-relaxed"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Provider Signature
+                </label>
+                <input
+                  value={providerSignature}
+                  onChange={(e) => setProviderSignature(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Certification Date
+                </label>
+                <input
+                  value={certificationDate}
+                  onChange={(e) => setCertificationDate(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Claim Status
+                </label>
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as Claim['status'])}
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                >
+                  <option value="draft">Draft</option>
+                  <option value="ready">Ready to Submit</option>
+                  <option value="submitted">Submitted</option>
+                  <option value="paid">Paid</option>
+                  <option value="denied">Denied</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Superbill Footer Notes (UTN / MTF info)
+              </label>
+              <input
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded"
+              />
+            </div>
+          </div>
+
+          {/* SkyTherapist Portal Sync Footer */}
+          <div className="pt-4 border-t border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-50 -mx-6 -mb-6 px-6 py-4">
+            <div className="text-xs">
+              <div className="font-medium text-slate-900">
+                SkyTherapist Portal Claim Sync (portal.skytherapist.io)
+              </div>
+              <div className="text-slate-600 mt-0.5">
+                Sync Status: <span className="font-medium capitalize">{portalSyncStatus.replace('_', ' ')}</span>
+                {portalClaimRef ? ` · Portal Ref ${portalClaimRef}` : ''}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                value={portalClaimRef}
+                onChange={(e) => setPortalClaimRef(e.target.value)}
+                placeholder="Portal Confirmation #"
+                className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded w-40"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCopyPortalPacket()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+              >
+                {copiedPacket ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedPacket ? 'Copied Packet' : 'Copy Packet'}
+              </button>
+              <a
+                href={settings?.portalUrl || 'https://portal.skytherapist.io'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+              >
+                Open Portal
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                disabled={syncingPortal}
+                onClick={() => void handleMarkPortalSynced()}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                {syncingPortal ? 'Syncing...' : 'Mark Synced'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
