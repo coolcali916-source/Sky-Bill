@@ -68,7 +68,7 @@ const SAMPLE_FILES: Record<string, string> = {
 // In-memory Microsoft/Outlook OAuth state & access token store
 const outlookStates = new Map<
   string,
-  { mode: 'signin' | 'connect'; uid?: string; redirectUri: string; expiresAt: number }
+  { mode: 'signin' | 'connect'; uid?: string; redirectUri: string; scope: string; expiresAt: number }
 >();
 const outlookTokens = new Map<
   string,
@@ -898,10 +898,12 @@ async function createApp() {
     }
 
     const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+    const scope = 'openid profile email';
     const state = crypto.randomBytes(24).toString('hex');
     outlookStates.set(state, {
       mode: 'signin',
       redirectUri,
+      scope,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
@@ -910,7 +912,7 @@ async function createApp() {
       response_type: 'code',
       redirect_uri: redirectUri,
       response_mode: 'query',
-      scope: 'openid profile email User.Read Mail.Read',
+      scope,
       prompt: 'select_account',
       state,
     });
@@ -972,11 +974,13 @@ async function createApp() {
 
     const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
     const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
+    const scope = 'openid profile email User.Read Mail.Read';
     const state = crypto.randomBytes(24).toString('hex');
     outlookStates.set(state, {
       mode: 'connect',
       uid: req.user!.uid,
       redirectUri,
+      scope,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
@@ -985,7 +989,7 @@ async function createApp() {
       response_type: 'code',
       redirect_uri: redirectUri,
       response_mode: 'query',
-      scope: 'openid profile email User.Read Mail.Read',
+      scope,
       state,
     });
 
@@ -994,10 +998,34 @@ async function createApp() {
     });
   });
 
+  function decodeJwtPayload(jwt: string): Record<string, any> | null {
+    try {
+      const parts = jwt.split('.');
+      if (parts.length !== 3) return null;
+      return JSON.parse(decodeBase64Url(parts[1]).toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  function sendPopupError(res: express.Response, statusCode: number, message: string) {
+    const safeMsg = JSON.stringify(message);
+    res.status(statusCode).send(`<!doctype html><html><body><script>
+      if (window.opener) {
+        window.opener.postMessage({ type: 'MICROSOFT_SIGNIN_ERROR', error: ${safeMsg} }, '*');
+        window.close();
+      }
+    </script><p>Microsoft sign-in could not be completed. You may close this window.</p></body></html>`);
+  }
+
   const handleOutlookCallback = async (req: express.Request, res: express.Response) => {
-    const errorParam = typeof req.query.error_description === 'string' ? req.query.error_description : '';
-    if (errorParam) {
-      res.status(400).send('Microsoft authorization was cancelled or denied. You may close this window.');
+    const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+    const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
+    if (oauthError || errorDesc) {
+      const conciseError = errorDesc
+        ? errorDesc.split('\r\n')[0].split('\n')[0].slice(0, 260)
+        : `Microsoft authorization failed (${oauthError}).`;
+      sendPopupError(res, 400, conciseError);
       return;
     }
 
@@ -1005,7 +1033,7 @@ async function createApp() {
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const stateEntry = state ? outlookStates.get(state) : undefined;
     if (!code || !stateEntry || stateEntry.expiresAt < Date.now()) {
-      res.status(400).send('Invalid or expired Microsoft authorization state. Close this window and retry.');
+      sendPopupError(res, 400, 'Invalid or expired Microsoft sign-in state. Please try again.');
       return;
     }
     outlookStates.delete(state);
@@ -1023,44 +1051,68 @@ async function createApp() {
             code,
             redirect_uri: stateEntry.redirectUri,
             grant_type: 'authorization_code',
-            scope: 'openid profile email User.Read Mail.Read',
+            scope: stateEntry.scope,
           }),
         }
       );
 
       if (!tokenRes.ok) {
-        res.status(502).send('Microsoft token exchange failed. Check client secret and redirect URI.');
+        let tokenErrMsg = 'Microsoft token exchange failed. Check client secret and redirect URI.';
+        try {
+          const errBody = (await tokenRes.json()) as { error_description?: string };
+          if (errBody?.error_description) {
+            tokenErrMsg = errBody.error_description.split('\r\n')[0].split('\n')[0].slice(0, 260);
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+        sendPopupError(res, 502, tokenErrMsg);
         return;
       }
 
-      const tokenData = (await tokenRes.json()) as { access_token: string; expires_in?: number };
+      const tokenData = (await tokenRes.json()) as {
+        access_token?: string;
+        id_token?: string;
+        expires_in?: number;
+      };
       let msId = '';
       let accountEmail = '';
       let displayName = '';
 
-      const meRes = await fetch('https://graph.microsoft.com/v1.0/me', {
-        headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      });
-      if (meRes.ok) {
-        const me = (await meRes.json()) as any;
-        msId = String(me.id || '');
-        accountEmail = String(me.mail || me.userPrincipalName || '');
-        displayName = String(me.displayName || accountEmail || 'Microsoft Clinician');
+      // Read clinician identity directly from the OpenID Connect id_token (no Graph API scope needed for sign-in)
+      if (tokenData.id_token) {
+        const claims = decodeJwtPayload(tokenData.id_token);
+        if (claims) {
+          if (claims.aud && claims.aud !== process.env.MICROSOFT_CLIENT_ID) {
+            sendPopupError(res, 401, 'Microsoft ID token audience mismatch.');
+            return;
+          }
+          msId = String(claims.oid || claims.sub || '');
+          accountEmail = String(claims.email || claims.preferred_username || claims.upn || '');
+          displayName = String(claims.name || accountEmail || 'Microsoft Clinician');
+        }
+      }
+
+      // When connecting Outlook mailbox (Mail.Read / User.Read), also enrich from Graph /me if available
+      if (stateEntry.mode === 'connect' && tokenData.access_token) {
+        const meRes = await fetch('https://graph.microsoft.com/v1.0/me', {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        });
+        if (meRes.ok) {
+          const me = (await meRes.json()) as any;
+          msId = msId || String(me.id || '');
+          accountEmail = String(me.mail || me.userPrincipalName || accountEmail);
+          displayName = String(me.displayName || displayName || accountEmail || 'Microsoft Clinician');
+        }
       }
 
       if (stateEntry.mode === 'signin') {
         const uid = `ms:${msId || crypto.createHash('sha256').update(accountEmail || crypto.randomUUID()).digest('hex').slice(0, 24)}`;
-        outlookTokens.set(uid, {
-          accessToken: tokenData.access_token,
-          expiresAt: Date.now() + (Number(tokenData.expires_in || 3600) - 60) * 1000,
-          accountEmail,
-          displayName,
-        });
 
         const { sessionToken, user } = createMicrosoftSession({
           uid,
           email: accountEmail,
-          name: displayName,
+          name: displayName || accountEmail || 'Microsoft Clinician',
         });
         const exchangeCode = createMicrosoftExchangeCode(sessionToken, user);
         const safeCode = JSON.stringify(exchangeCode);
@@ -1077,12 +1129,14 @@ async function createApp() {
       }
 
       const targetUid = stateEntry.uid!;
-      outlookTokens.set(targetUid, {
-        accessToken: tokenData.access_token,
-        expiresAt: Date.now() + (Number(tokenData.expires_in || 3600) - 60) * 1000,
-        accountEmail,
-        displayName,
-      });
+      if (tokenData.access_token) {
+        outlookTokens.set(targetUid, {
+          accessToken: tokenData.access_token,
+          expiresAt: Date.now() + (Number(tokenData.expires_in || 3600) - 60) * 1000,
+          accountEmail,
+          displayName,
+        });
+      }
 
       res.send(`<!doctype html><html><body><script>
         if (window.opener) {
@@ -1094,7 +1148,7 @@ async function createApp() {
       </script><p>Outlook connected. You may close this window.</p></body></html>`);
     } catch (err) {
       console.error('Microsoft OAuth callback error:', err);
-      res.status(500).send('Failed to complete Microsoft authentication.');
+      sendPopupError(res, 500, 'Failed to complete Microsoft authentication.');
     }
   };
 

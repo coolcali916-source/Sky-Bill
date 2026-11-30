@@ -200,6 +200,21 @@ export default function App() {
       if (!isTrustedOrigin) return;
 
       if (
+        event.data?.type === 'MICROSOFT_SIGNIN_ERROR' &&
+        typeof event.data.error === 'string'
+      ) {
+        if (msPopupWatcherRef.current !== null) {
+          window.clearInterval(msPopupWatcherRef.current);
+          msPopupWatcherRef.current = null;
+        }
+        setAuthError(event.data.error);
+        notify(event.data.error, 'error');
+        setIsSigningIn(false);
+        setSigningInProvider(null);
+        return;
+      }
+
+      if (
         event.data?.type === 'MICROSOFT_SIGNIN_CODE' &&
         typeof event.data.exchangeCode === 'string'
       ) {
