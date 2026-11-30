@@ -40,7 +40,7 @@ import type {
 type NavTab = 'overview' | 'inbox' | 'patients' | 'superbills' | 'portal';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'overview', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'inbox', label: 'ScheduleVet Inbox', icon: Inbox },
   { id: 'patients', label: 'Patients & Referrals', icon: Users },
   { id: 'superbills', label: 'Superbill Builder', icon: FileSpreadsheet },
@@ -378,7 +378,7 @@ export default function App() {
     );
   }
 
-  const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Overview';
+  const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeTab)?.label || 'Dashboard';
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex">
@@ -564,11 +564,16 @@ export default function App() {
                   appointments={appointments}
                   claims={claims}
                   patients={patients}
+                  authorizations={authorizations}
+                  rates={rates}
                   onNavigate={setActiveTab}
                   onStartSuperbillFromAppointment={handleStartSuperbillFromAppointment}
+                  onStartSuperbillForPatient={handleStartSuperbillForPatient}
                   onOpenClaim={handleOpenClaim}
                   onPreviewPdf={setPdfModal}
                   onOpenVoiceSms={setVoiceModal}
+                  onRefreshAll={refreshAllData}
+                  onNotify={notify}
                 />
               )}
 

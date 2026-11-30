@@ -160,6 +160,30 @@ function getAppBaseUrl(): string {
   return (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 }
 
+const UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
+
+function getMicrosoftOAuthConfig() {
+  const rawClientId = (process.env.MICROSOFT_CLIENT_ID || '').trim();
+  const clientIdMatch = rawClientId.match(UUID_RE);
+  const clientId = clientIdMatch ? clientIdMatch[0] : rawClientId;
+  const clientSecret = (process.env.MICROSOFT_CLIENT_SECRET || '').trim();
+
+  const rawTenant = (process.env.MICROSOFT_TENANT_ID || 'common').trim();
+  const tenantMatch = rawTenant.match(UUID_RE);
+  const tenant = ['common', 'consumers', 'organizations'].includes(rawTenant.toLowerCase())
+    ? rawTenant.toLowerCase()
+    : tenantMatch
+      ? tenantMatch[0]
+      : rawTenant || 'common';
+
+  return {
+    clientId,
+    clientSecret,
+    tenant,
+    configured: Boolean(clientId && clientSecret),
+  };
+}
+
 async function createApp() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
@@ -197,14 +221,13 @@ async function createApp() {
   });
 
   app.get('/api/settings', requireAuth, (_req, res) => {
+    const msConfig = getMicrosoftOAuthConfig();
     res.json({
       settings: getProviderSettings(),
       portalSecretsConfigured: Boolean(
         process.env.SKYTHERAPIST_PORTAL_USERNAME && process.env.SKYTHERAPIST_PORTAL_PASSWORD
       ),
-      outlookConfigured: Boolean(
-        process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
-      ),
+      outlookConfigured: msConfig.configured,
       outlookCallbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
     });
   });
@@ -874,21 +897,19 @@ async function createApp() {
 
   // Public auth provider discovery (non-sensitive configuration metadata only)
   app.get('/api/auth/providers', (_req, res) => {
+    const msConfig = getMicrosoftOAuthConfig();
     res.json({
       google: true,
-      microsoftConfigured: Boolean(
-        process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
-      ),
+      microsoftConfigured: msConfig.configured,
       microsoftCallbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
     });
   });
 
   // Public Microsoft Sign-In URL generator (opens Microsoft authorize URL directly in popup)
   app.get('/api/auth/microsoft/url', (_req, res) => {
-    const clientId = process.env.MICROSOFT_CLIENT_ID;
-    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET;
+    const { clientId, clientSecret, tenant, configured } = getMicrosoftOAuthConfig();
     const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
-    if (!clientId || !clientSecret) {
+    if (!configured) {
       res.status(400).json({
         error:
           'Microsoft Sign-In requires MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings > Secrets.',
@@ -897,7 +918,6 @@ async function createApp() {
       return;
     }
 
-    const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
     const scope = 'openid profile email';
     const state = crypto.randomBytes(24).toString('hex');
     outlookStates.set(state, {
@@ -953,8 +973,9 @@ async function createApp() {
     const uid = req.user!.uid;
     const tokenInfo = outlookTokens.get(uid);
     const connected = Boolean(tokenInfo && tokenInfo.expiresAt > Date.now());
+    const msConfig = getMicrosoftOAuthConfig();
     res.json({
-      configured: Boolean(process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET),
+      configured: msConfig.configured,
       connected,
       accountEmail: connected ? tokenInfo?.accountEmail : undefined,
       callbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
@@ -962,9 +983,8 @@ async function createApp() {
   });
 
   app.get('/api/outlook/auth-url', requireAuth, (req: AuthRequest, res) => {
-    const clientId = process.env.MICROSOFT_CLIENT_ID;
-    const clientSecret = process.env.MICROSOFT_CLIENT_SECRET;
-    if (!clientId || !clientSecret) {
+    const { clientId, tenant, configured } = getMicrosoftOAuthConfig();
+    if (!configured) {
       res.status(400).json({
         error: 'Microsoft Outlook OAuth is not configured yet. Add MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings > Secrets.',
         callbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
@@ -972,7 +992,6 @@ async function createApp() {
       return;
     }
 
-    const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
     const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
     const scope = 'openid profile email User.Read Mail.Read';
     const state = crypto.randomBytes(24).toString('hex');
@@ -1039,15 +1058,15 @@ async function createApp() {
     outlookStates.delete(state);
 
     try {
-      const tenant = process.env.MICROSOFT_TENANT_ID || 'common';
+      const { clientId, clientSecret, tenant } = getMicrosoftOAuthConfig();
       const tokenRes = await fetch(
         `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({
-            client_id: process.env.MICROSOFT_CLIENT_ID!,
-            client_secret: process.env.MICROSOFT_CLIENT_SECRET!,
+            client_id: clientId,
+            client_secret: clientSecret,
             code,
             redirect_uri: stateEntry.redirectUri,
             grant_type: 'authorization_code',
@@ -1083,7 +1102,7 @@ async function createApp() {
       if (tokenData.id_token) {
         const claims = decodeJwtPayload(tokenData.id_token);
         if (claims) {
-          if (claims.aud && claims.aud !== process.env.MICROSOFT_CLIENT_ID) {
+          if (claims.aud && claims.aud !== clientId) {
             sendPopupError(res, 401, 'Microsoft ID token audience mismatch.');
             return;
           }
