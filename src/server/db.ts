@@ -1,5 +1,5 @@
-import Database from 'better-sqlite3';
 import fs from 'fs';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import type {
   Appointment,
@@ -21,10 +21,21 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 
 const DB_PATH = path.join(DATA_DIR, 'skybill.db');
-const db = new Database(DB_PATH);
+const db = new DatabaseSync(DB_PATH);
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+
+function runTransaction<T>(fn: () => T): T {
+  db.exec('BEGIN');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
 
 // Initialize relational schema
 db.exec(`
@@ -264,7 +275,7 @@ function seedInitialData() {
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
-    const seedRatesTx = db.transaction(() => {
+    runTransaction(() => {
       for (const [code, desc, fee] of medMgmtRates) {
         const payout = Math.round(fee * 0.6 * 100) / 100;
         insertRate.run(code, desc, 'med_mgmt', fee, 60.0, payout, '2026-09-01');
@@ -273,13 +284,12 @@ function seedInitialData() {
         insertRate.run(code, desc, 'therapy', fee, 100.0, payout, '2026-09-01');
       }
     });
-    seedRatesTx();
   }
 
   // 3. Seed records directly from the user's attached TriWest Referral & ScheduleVet Email PDFs
   const patientCount = db.prepare('SELECT COUNT(*) as c FROM patients').get() as { c: number };
   if (patientCount.c === 0) {
-    const seedWorkspaceTx = db.transaction(() => {
+    runTransaction(() => {
       // Patient 1: ERNESTO ACEBO (from attached R._ACEBO_Patient_Referral_39e7c284.pdf)
       const p1 = db.prepare(`
         INSERT INTO patients (
@@ -465,7 +475,6 @@ function seedInitialData() {
         'Psychiatric Diagnostic Evaluation (Therapy Track $65/hr)'
       );
     });
-    seedWorkspaceTx();
   }
 }
 
@@ -1132,7 +1141,7 @@ export function saveClaim(input: {
   const totalBilled = Math.round(lines.reduce((s, li) => s + Number(li.chargeAmount || 0) * Number(li.units || 1), 0) * 100) / 100;
   const estimatedPayout = Math.round(lines.reduce((s, li) => s + Number(li.payoutAmount || 0) * Number(li.units || 1), 0) * 100) / 100;
 
-  const saveTx = db.transaction(() => {
+  const savedId = runTransaction(() => {
     let claimId = input.id;
     if (claimId) {
       db.prepare(`
@@ -1262,7 +1271,6 @@ export function saveClaim(input: {
     return claimId;
   });
 
-  const savedId = saveTx();
   return getClaimById(savedId)!;
 }
 
