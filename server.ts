@@ -29,6 +29,7 @@ import {
   listAuthorizations,
   listClaims,
   listCommunications,
+  listDsm5Codes,
   listEmailSyncLogs,
   listPatients,
   recordCommunication,
@@ -38,12 +39,15 @@ import {
   updateClaimPortalSync,
   updateProviderSettings,
   upsertAuthorization,
+  upsertDsm5Code,
   upsertPatient,
 } from './src/server/db.ts';
+import { generateBasicTreatmentPlan } from './src/shared/dsm5Catalog.ts';
 import {
   parseScheduleVetEmailWithGemini,
   parseScheduleVetTextDeterministic,
   parseTriWestReferralPdf,
+  sendBillingChatMessage,
 } from './src/server/gemini.ts';
 import { generateFilledSuperbillPdf } from './src/server/superbillPdf.ts';
 import type { GmailAttachmentMeta, GmailScheduleVetMessage } from './src/types/skybill.ts';
@@ -73,6 +77,10 @@ const outlookStates = new Map<
 const outlookTokens = new Map<
   string,
   { accessToken: string; expiresAt: number; accountEmail?: string; displayName?: string }
+>();
+const microsoftDeviceFlows = new Map<
+  string,
+  { deviceCode: string; tenant: string; clientId: string; expiresAt: number }
 >();
 
 const upload = multer({
@@ -160,6 +168,25 @@ function getAppBaseUrl(): string {
   return (process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 }
 
+function resolveCallbackBaseUrl(req: express.Request): string {
+  const rawOrigin = typeof req.query.origin === 'string' ? req.query.origin.trim() : '';
+  if (rawOrigin) {
+    try {
+      const parsed = new URL(rawOrigin);
+      const isAllowed =
+        (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) ||
+        (parsed.protocol === 'http:' &&
+          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'));
+      if (isAllowed) {
+        return parsed.origin.replace(/\/+$/, '');
+      }
+    } catch {
+      // fall back to APP_URL
+    }
+  }
+  return getAppBaseUrl();
+}
+
 const UUID_RE = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
 
 function getMicrosoftOAuthConfig() {
@@ -243,6 +270,49 @@ async function createApp() {
 
   app.get('/api/rates', requireAuth, (_req, res) => {
     res.json(getRateSheet());
+  });
+
+  // DSM-5 / ICD-10-CM Catalog & Authorized-Appointment Treatment Plan Generator
+  app.get('/api/dsm5', requireAuth, (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    res.json(listDsm5Codes({ search, category }));
+  });
+
+  app.post('/api/dsm5', requireAuth, (req, res) => {
+    try {
+      const created = upsertDsm5Code(req.body || {});
+      res.status(201).json(created);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Failed to save DSM-5 code.' });
+    }
+  });
+
+  app.post('/api/treatment-plans/generate', requireAuth, (req, res) => {
+    const rawCodes = Array.isArray(req.body?.codes) ? req.body.codes : [];
+    const authorizedAppointments = Math.max(
+      1,
+      Math.min(120, Math.round(Number(req.body?.authorizedAppointments) || 12))
+    );
+    const catalog = listDsm5Codes();
+    const validSlots = new Set(['A', 'B', 'C', 'D']);
+    const plans = rawCodes
+      .filter((item: any) => item && typeof item.code === 'string' && item.code.trim())
+      .slice(0, 4)
+      .map((item: any, idx: number) => {
+        const slot = (validSlots.has(item.slot) ? item.slot : (['A', 'B', 'C', 'D'][idx] || 'A')) as
+          | 'A'
+          | 'B'
+          | 'C'
+          | 'D';
+        return generateBasicTreatmentPlan({
+          slot,
+          code: item.code.trim(),
+          authorizedAppointments,
+          catalog,
+        });
+      });
+    res.json({ authorizedAppointments, plans });
   });
 
   // Database export backup (JSON)
@@ -906,9 +976,9 @@ async function createApp() {
   });
 
   // Public Microsoft Sign-In URL generator (opens Microsoft authorize URL directly in popup)
-  app.get('/api/auth/microsoft/url', (_req, res) => {
-    const { clientId, clientSecret, tenant, configured } = getMicrosoftOAuthConfig();
-    const redirectUri = `${getAppBaseUrl()}/auth/outlook/callback`;
+  app.get('/api/auth/microsoft/url', (req, res) => {
+    const { clientId, tenant, configured } = getMicrosoftOAuthConfig();
+    const redirectUri = `${resolveCallbackBaseUrl(req)}/auth/outlook/callback`;
     if (!configured) {
       res.status(400).json({
         error:
@@ -942,6 +1012,146 @@ async function createApp() {
     });
   });
 
+  // Microsoft OAuth 2.0 Device Code Flow (works inside AI Studio preview iframe with zero redirect back to ais-dev)
+  app.post('/api/auth/microsoft/device-code', async (_req, res) => {
+    const { clientId, tenant, configured } = getMicrosoftOAuthConfig();
+    if (!configured) {
+      res.status(400).json({
+        error:
+          'Microsoft Sign-In requires MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings > Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const dcRes = await fetch(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/devicecode`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: clientId,
+            scope: 'openid profile email',
+          }),
+        }
+      );
+      const data = (await dcRes.json()) as any;
+      if (!dcRes.ok || !data?.device_code || !data?.user_code) {
+        const rawDesc = String(data?.error_description || data?.error || '');
+        if (rawDesc.includes('AADSTS7000218')) {
+          res.status(400).json({
+            error:
+              'Enable "Allow public client flows" in Azure Portal → App Registrations → Authentication → Advanced settings → Save, then retry Device Code sign-in.',
+          });
+          return;
+        }
+        res.status(502).json({
+          error: rawDesc ? rawDesc.split('\r\n')[0].split('\n')[0].slice(0, 240) : 'Failed to start Microsoft device sign-in.',
+        });
+        return;
+      }
+
+      const pollId = crypto.randomBytes(24).toString('hex');
+      const expiresIn = Number(data.expires_in || 900);
+      microsoftDeviceFlows.set(pollId, {
+        deviceCode: String(data.device_code),
+        tenant,
+        clientId,
+        expiresAt: Date.now() + expiresIn * 1000,
+      });
+
+      res.json({
+        pollId,
+        userCode: String(data.user_code),
+        verificationUri: String(data.verification_uri || 'https://microsoft.com/devicelogin'),
+        expiresIn,
+        interval: Math.max(3, Number(data.interval || 5)),
+        message: String(data.message || ''),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to initiate Microsoft device sign-in.' });
+    }
+  });
+
+  app.post('/api/auth/microsoft/device-poll', async (req, res) => {
+    const pollId = typeof req.body?.pollId === 'string' ? req.body.pollId.trim() : '';
+    const entry = pollId ? microsoftDeviceFlows.get(pollId) : undefined;
+    if (!entry || entry.expiresAt <= Date.now()) {
+      if (pollId) microsoftDeviceFlows.delete(pollId);
+      res.status(400).json({ status: 'expired', error: 'Sign-in code expired. Generate a new code and try again.' });
+      return;
+    }
+
+    try {
+      const tokenRes = await fetch(
+        `https://login.microsoftonline.com/${encodeURIComponent(entry.tenant)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+            client_id: entry.clientId,
+            device_code: entry.deviceCode,
+          }),
+        }
+      );
+
+      const tokenData = (await tokenRes.json()) as any;
+      if (!tokenRes.ok) {
+        const errCode = String(tokenData?.error || '');
+        if (errCode === 'authorization_pending' || errCode === 'slow_down') {
+          res.json({ status: 'pending' });
+          return;
+        }
+        microsoftDeviceFlows.delete(pollId);
+        const rawDesc = String(tokenData?.error_description || errCode || 'Microsoft sign-in failed.');
+        if (rawDesc.includes('AADSTS7000218')) {
+          res.status(400).json({
+            status: 'error',
+            error:
+              'Enable "Allow public client flows" in Azure Portal → App Registrations → Authentication → Advanced settings → Save, then try again.',
+          });
+          return;
+        }
+        res.status(400).json({
+          status: 'error',
+          error: rawDesc.split('\r\n')[0].split('\n')[0].slice(0, 240),
+        });
+        return;
+      }
+
+      microsoftDeviceFlows.delete(pollId);
+
+      let msId = '';
+      let accountEmail = '';
+      let displayName = '';
+      if (tokenData.id_token) {
+        const parts = String(tokenData.id_token).split('.');
+        if (parts.length === 3) {
+          const claims = JSON.parse(decodeBase64Url(parts[1]).toString('utf8'));
+          if (claims.aud && claims.aud !== entry.clientId) {
+            res.status(401).json({ status: 'error', error: 'Microsoft ID token audience mismatch.' });
+            return;
+          }
+          msId = String(claims.oid || claims.sub || '');
+          accountEmail = String(claims.email || claims.preferred_username || claims.upn || '');
+          displayName = String(claims.name || accountEmail || 'Microsoft Clinician');
+        }
+      }
+
+      const uid = `ms:${msId || crypto.createHash('sha256').update(accountEmail || crypto.randomUUID()).digest('hex').slice(0, 24)}`;
+      const { sessionToken, user } = createMicrosoftSession({
+        uid,
+        email: accountEmail,
+        name: displayName || accountEmail || 'Microsoft Clinician',
+      });
+
+      res.json({ status: 'authenticated', sessionToken, user });
+    } catch (err: any) {
+      res.status(500).json({ status: 'error', error: err?.message || 'Microsoft device poll failed.' });
+    }
+  });
+
   // Exchange single-use code from Microsoft popup for signed SkyBill session token
   app.post('/api/auth/microsoft/exchange', (req, res) => {
     const exchangeCode = typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode.trim() : '';
@@ -966,6 +1176,83 @@ async function createApp() {
       outlookTokens.delete(req.user.uid);
     }
     res.json({ ok: true });
+  });
+
+  // Multi-turn Gemini Clinical Billing Assistant Chatbot
+  app.post('/api/chat', requireAuth, async (req, res) => {
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) {
+      res.status(400).json({ error: 'Message is required.' });
+      return;
+    }
+    const mode = req.body?.mode === 'fast' ? 'fast' : 'standard';
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history = rawHistory
+      .filter(
+        (h: any) =>
+          h && (h.role === 'user' || h.role === 'model') && typeof h.text === 'string' && h.text.trim()
+      )
+      .map((h: any) => ({ role: h.role as 'user' | 'model', text: h.text.trim() }));
+
+    try {
+      const settings = getProviderSettings();
+      const summary = getDashboardSummary();
+      const rates = getRateSheet();
+      const patients = listPatients();
+      const claims = listClaims();
+      const appointments = listAppointments();
+
+      const workspaceContext = [
+        `Provider: ${settings.renderingProviderName} | ${settings.practiceName} | NPI ${settings.npi} | TIN ${settings.tin} | Default Track: ${settings.defaultRateTrack}`,
+        `KPI Summary: ${summary.totalPatients} patients, ${summary.activeAuthorizations} active auths, ${summary.upcomingAppointments} scheduled/completed visits, ${summary.readyClaimsCount} ready/draft claims, ${summary.submittedClaimsCount} submitted/paid claims, Total Billed $${summary.totalBilledAmount.toFixed(2)}, Est Payout $${summary.estimatedPayoutAmount.toFixed(2)}`,
+        `Sept 2026 TRICARE Rates:\n${rates
+          .map(
+            (r) =>
+              `- ${r.cptCode} [${r.category === 'med_mgmt' ? 'Med Mgmt 60% CMS' : 'Therapy $65/hr'}]: CMS $${r.cmsNonFacilityFee.toFixed(2)}, Payout $${r.providerPayout.toFixed(2)} — ${r.description}`
+          )
+          .join('\n')}`,
+        `Patients (${patients.length}):\n${patients
+          .slice(0, 15)
+          .map(
+            (p) =>
+              `- ${p.fullName} | DOB ${p.dob || 'N/A'} | DX ${p.primaryIcd10 || 'N/A'} (${p.primaryDxDesc || ''}) | Plan ${p.insurancePlan}`
+          )
+          .join('\n')}`,
+        `Recent Claims (${claims.length}):\n${claims
+          .slice(0, 15)
+          .map((c) => {
+            const dxList = [c.primaryIcd10, c.secondaryIcd10, c.additionalIcd101, c.additionalIcd102]
+              .filter(Boolean)
+              .join(', ');
+            const planSummary = (c.treatmentPlans || [])
+              .map((tp) => `${tp.dsm5Code} (${tp.authorizedAppointments} visits: ${tp.modality})`)
+              .join('; ');
+            return `- ${c.claimNumber} | ${c.patientName} | Auth ${c.authNumber || 'None'} (${c.authorizedAppointments || 0} auth visits) | DSM-5: ${dxList || 'None'} | Plans: ${planSummary || 'None'} | Track ${c.rateTrack} | Status ${c.status} | Portal ${c.portalSyncStatus} | Billed $${c.totalBilled.toFixed(2)} / Payout $${c.estimatedPayout.toFixed(2)}`;
+          })
+          .join('\n')}`,
+        `Recent Appointments (${appointments.length}):\n${appointments
+          .slice(0, 15)
+          .map(
+            (a) =>
+              `- ${a.appointmentDate} ${a.appointmentTime} | ${a.patientName} | CPT ${a.cptCode} | Status ${a.status} | Auth ${a.authNumber || 'Pending'}`
+          )
+          .join('\n')}`,
+      ].join('\n\n');
+
+      const result = await sendBillingChatMessage({
+        history,
+        message,
+        mode,
+        workspaceContext,
+      });
+      res.json(result);
+    } catch (err: any) {
+      console.error('Gemini chat error:', err);
+      const status = typeof err?.status === 'number' && err.status >= 400 ? err.status : 500;
+      res.status(status).json({
+        error: err?.message || 'Failed to generate assistant response.',
+      });
+    }
   });
 
   // Microsoft Outlook / Graph OAuth (3P Popup Flow per oauth-integration skill)

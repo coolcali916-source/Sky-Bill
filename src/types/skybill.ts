@@ -116,6 +116,41 @@ export interface ClaimLineItem {
   description: string;
 }
 
+export interface Dsm5CodeEntry {
+  id?: number;
+  code: string;
+  dsm5Label: string;
+  category: string;
+  modality: string;
+  measurementTool: string;
+  defaultFrequency: string;
+  coreGoals: string[];
+  coreInterventions: string[];
+  dischargeCriteria: string;
+  isCustom?: boolean;
+}
+
+export interface TreatmentPlanPhase {
+  sessionRange: string;
+  phaseTitle: string;
+  focus: string;
+}
+
+export interface ClaimTreatmentPlan {
+  slot: 'A' | 'B' | 'C' | 'D';
+  dsm5Code: string;
+  dsm5Label: string;
+  category: string;
+  authorizedAppointments: number;
+  frequency: string;
+  modality: string;
+  measurementTool: string;
+  primaryGoal: string;
+  objectives: string[];
+  sessionPhases: TreatmentPlanPhase[];
+  dischargeCriteria: string;
+}
+
 export interface Claim {
   id: number;
   claimNumber: string;
@@ -126,6 +161,7 @@ export interface Claim {
   patientDbn?: string;
   patientSponsorSsn?: string;
   authorizationId: number | null;
+  authorizedAppointments: number;
   rateTrack: 'therapy_65' | 'med_mgmt_60';
   renderingProvider: string;
   practiceName: string;
@@ -139,6 +175,7 @@ export interface Claim {
   secondaryIcd10: string;
   additionalIcd101: string;
   additionalIcd102: string;
+  treatmentPlans: ClaimTreatmentPlan[];
   treatmentProgress: string;
   providerSignature: string;
   certificationDate: string;

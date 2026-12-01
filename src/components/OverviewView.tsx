@@ -19,10 +19,12 @@ import type {
   Authorization,
   Claim,
   DashboardSummary,
+  Dsm5CodeEntry,
   Patient,
   ProviderSettings,
   RateSheetEntry,
 } from '../types/skybill.ts';
+import { Dsm5CodeSelector } from './Dsm5CodeSelector.tsx';
 
 interface OverviewViewProps {
   summary: DashboardSummary | null;
@@ -32,7 +34,8 @@ interface OverviewViewProps {
   patients: Patient[];
   authorizations: Authorization[];
   rates: RateSheetEntry[];
-  onNavigate: (tab: 'overview' | 'inbox' | 'patients' | 'superbills' | 'portal') => void;
+  dsm5Codes: Dsm5CodeEntry[];
+  onNavigate: (tab: 'overview' | 'inbox' | 'patients' | 'superbills' | 'dsm5' | 'portal' | 'chat') => void;
   onStartSuperbillFromAppointment: (appt: Appointment) => void;
   onStartSuperbillForPatient: (patient: Patient, auth?: Authorization) => void;
   onOpenClaim: (claimId: number) => void;
@@ -96,6 +99,7 @@ export function OverviewView({
   patients,
   authorizations,
   rates,
+  dsm5Codes,
   onNavigate,
   onStartSuperbillFromAppointment,
   onStartSuperbillForPatient,
@@ -365,6 +369,7 @@ export function OverviewView({
         body: JSON.stringify({
           patientId: pid,
           authorizationId: auth?.id ?? null,
+          authorizedAppointments: auth?.visitsAuthorized || 12,
           rateTrack: claimRateTrack,
           authNumber: claimAuthOverride.trim() || auth?.triwestRefNumber || '',
           groupNumber: patient?.groupNumber || '',
@@ -556,6 +561,7 @@ export function OverviewView({
           body: JSON.stringify({
             patientId: c.patientId,
             authorizationId: c.authorizationId,
+            authorizedAppointments: c.authorizedAppointments || authByPatient.get(c.patientId)?.visitsAuthorized || 12,
             rateTrack: c.rateTrack,
             renderingProvider: c.renderingProvider,
             practiceName: c.practiceName,
@@ -569,6 +575,7 @@ export function OverviewView({
             secondaryIcd10: editClaimIcd2.trim(),
             additionalIcd101: c.additionalIcd101,
             additionalIcd102: c.additionalIcd102,
+            treatmentPlans: c.treatmentPlans,
             treatmentProgress: editClaimProgress.trim(),
             providerSignature: c.providerSignature,
             certificationDate: c.certificationDate,
@@ -941,15 +948,13 @@ export function OverviewView({
 
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Primary ICD-10
-                      </label>
-                      <input
-                        type="text"
+                      <Dsm5CodeSelector
+                        label="Primary DSM-5 / ICD-10"
                         value={claimIcdOverride}
-                        onChange={(e) => setClaimIcdOverride(e.target.value)}
-                        placeholder="e.g. R45.82"
-                        className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0369A1]"
+                        onChange={(code) => setClaimIcdOverride(code)}
+                        dsm5Codes={dsm5Codes}
+                        placeholder="F43.12, R45.82"
+                        compact
                       />
                     </div>
                     <div>
@@ -1207,15 +1212,16 @@ export function OverviewView({
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Primary ICD-10
-                      </label>
-                      <input
-                        type="text"
+                      <Dsm5CodeSelector
+                        label="Primary DSM-5 / ICD-10"
                         value={ptPrimaryIcd10}
-                        onChange={(e) => setPtPrimaryIcd10(e.target.value)}
-                        placeholder="e.g. F41.1"
-                        className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0369A1]"
+                        onChange={(code, matched) => {
+                          setPtPrimaryIcd10(code);
+                          if (matched) setPtPrimaryDxDesc(matched.dsm5Label);
+                        }}
+                        dsm5Codes={dsm5Codes}
+                        placeholder="F41.1, F43.12"
+                        compact
                       />
                     </div>
                     <div>
@@ -1739,25 +1745,23 @@ export function OverviewView({
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Primary ICD-10
-                      </label>
-                      <input
-                        type="text"
+                      <Dsm5CodeSelector
+                        label="Primary DSM-5 / ICD-10 (A)"
                         value={editClaimIcd1}
-                        onChange={(e) => setEditClaimIcd1(e.target.value)}
-                        className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0369A1]"
+                        onChange={(code) => setEditClaimIcd1(code)}
+                        dsm5Codes={dsm5Codes}
+                        placeholder="F43.12, R45.82"
+                        compact
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Secondary ICD-10
-                      </label>
-                      <input
-                        type="text"
+                      <Dsm5CodeSelector
+                        label="Secondary DSM-5 / ICD-10 (B)"
                         value={editClaimIcd2}
-                        onChange={(e) => setEditClaimIcd2(e.target.value)}
-                        className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0369A1]"
+                        onChange={(code) => setEditClaimIcd2(code)}
+                        dsm5Codes={dsm5Codes}
+                        placeholder="F41.1, F32.1"
+                        compact
                       />
                     </div>
                   </div>
@@ -1979,14 +1983,16 @@ export function OverviewView({
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
-                        Primary ICD-10
-                      </label>
-                      <input
-                        type="text"
+                      <Dsm5CodeSelector
+                        label="Primary DSM-5 / ICD-10"
                         value={editPtIcd}
-                        onChange={(e) => setEditPtIcd(e.target.value)}
-                        className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0369A1]"
+                        onChange={(code, matched) => {
+                          setEditPtIcd(code);
+                          if (matched) setEditPtDxDesc(matched.dsm5Label);
+                        }}
+                        dsm5Codes={dsm5Codes}
+                        placeholder="F43.12, F41.1"
+                        compact
                       />
                     </div>
                     <div>

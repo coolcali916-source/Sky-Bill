@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   FileSpreadsheet,
   Inbox,
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   SlidersHorizontal,
   Users,
   X,
 } from 'lucide-react';
-import { ClinicianSignInScreen } from './components/GoogleSignInButton.tsx';
+import { BillingChatView, type ChatMessageItem } from './components/BillingChatView.tsx';
+import { Dsm5CatalogView } from './components/Dsm5CatalogView.tsx';
+import {
+  ClinicianSignInScreen,
+  type MicrosoftDeviceCodeState,
+} from './components/GoogleSignInButton.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { PatientsReferralsView } from './components/PatientsReferralsView.tsx';
 import { PdfPreviewModal } from './components/PdfPreviewModal.tsx';
@@ -31,19 +38,22 @@ import type {
   Claim,
   CommunicationLog,
   DashboardSummary,
+  Dsm5CodeEntry,
   EmailSyncLog,
   Patient,
   ProviderSettings,
   RateSheetEntry,
 } from './types/skybill.ts';
 
-type NavTab = 'overview' | 'inbox' | 'patients' | 'superbills' | 'portal';
+type NavTab = 'overview' | 'inbox' | 'patients' | 'superbills' | 'dsm5' | 'portal' | 'chat';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'overview', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'inbox', label: 'ScheduleVet Inbox', icon: Inbox },
   { id: 'patients', label: 'Patients & Referrals', icon: Users },
   { id: 'superbills', label: 'Superbill Builder', icon: FileSpreadsheet },
+  { id: 'dsm5', label: 'DSM-5 & Plans', icon: BookOpen },
+  { id: 'chat', label: 'Billing Assistant', icon: MessageSquare },
   { id: 'portal', label: 'Rates & Portal', icon: SlidersHorizontal },
 ];
 
@@ -52,17 +62,22 @@ export default function App() {
   const [user, setUser] = useState<ClinicianSessionUser | null>(null);
   const [hasGmailToken, setHasGmailToken] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
-  const [signingInProvider, setSigningInProvider] = useState<'google' | 'microsoft' | null>(null);
+  const [signingInProvider, setSigningInProvider] = useState<
+    'google' | 'microsoft' | 'microsoft_code' | null
+  >(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [deviceCodeInfo, setDeviceCodeInfo] = useState<MicrosoftDeviceCodeState | null>(null);
   const [authProviders, setAuthProviders] = useState<{
     google: boolean;
     microsoftConfigured: boolean;
     microsoftCallbackUrl?: string;
   }>({ google: true, microsoftConfigured: false });
   const msPopupWatcherRef = useRef<number | null>(null);
+  const msDevicePollRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
 
   // Core SQLite-backed clinical billing state
   const [loadingData, setLoadingData] = useState(false);
@@ -73,6 +88,7 @@ export default function App() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [claims, setClaims] = useState<Claim[]>([]);
   const [rates, setRates] = useState<RateSheetEntry[]>([]);
+  const [dsm5Codes, setDsm5Codes] = useState<Dsm5CodeEntry[]>([]);
   const [emailLogs, setEmailLogs] = useState<EmailSyncLog[]>([]);
   const [communications, setCommunications] = useState<CommunicationLog[]>([]);
 
@@ -117,13 +133,14 @@ export default function App() {
   const refreshAllData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dash, pts, auths, appts, clms, rt, logs, comms] = await Promise.all([
+      const [dash, pts, auths, appts, clms, rt, dsm5, logs, comms] = await Promise.all([
         apiJson<{ summary: DashboardSummary; settings: ProviderSettings }>('/api/dashboard'),
         apiJson<Patient[]>('/api/patients'),
         apiJson<Authorization[]>('/api/authorizations'),
         apiJson<Appointment[]>('/api/appointments'),
         apiJson<Claim[]>('/api/claims'),
         apiJson<RateSheetEntry[]>('/api/rates'),
+        apiJson<Dsm5CodeEntry[]>('/api/dsm5'),
         apiJson<EmailSyncLog[]>('/api/emails/logs'),
         apiJson<CommunicationLog[]>('/api/communications'),
       ]);
@@ -134,6 +151,7 @@ export default function App() {
       setAppointments(appts);
       setClaims(clms);
       setRates(rt);
+      setDsm5Codes(dsm5);
       setEmailLogs(logs);
       setCommunications(comms);
     } catch (err) {
@@ -285,12 +303,26 @@ export default function App() {
     }
   };
 
+  const stopDevicePolling = useCallback(() => {
+    if (msDevicePollRef.current !== null) {
+      window.clearInterval(msDevicePollRef.current);
+      msDevicePollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopDevicePolling();
+    };
+  }, [stopDevicePolling]);
+
   const handleMicrosoftSignIn = async () => {
     setIsSigningIn(true);
     setSigningInProvider('microsoft');
     setAuthError(null);
     try {
-      const res = await fetch('/api/auth/microsoft/url');
+      const originParam = encodeURIComponent(window.location.origin);
+      const res = await fetch(`/api/auth/microsoft/url?origin=${originParam}`);
       const data = await res.json();
       if (!res.ok || !data?.url) {
         throw new Error(
@@ -330,7 +362,81 @@ export default function App() {
     }
   };
 
+  const handleCancelMicrosoftDeviceCode = () => {
+    stopDevicePolling();
+    setDeviceCodeInfo(null);
+    setIsSigningIn(false);
+    setSigningInProvider(null);
+  };
+
+  const handleStartMicrosoftDeviceCode = async () => {
+    stopDevicePolling();
+    setIsSigningIn(true);
+    setSigningInProvider('microsoft_code');
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/microsoft/device-code', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data?.pollId || !data?.userCode) {
+        throw new Error(data?.error || 'Failed to generate Microsoft sign-in code.');
+      }
+
+      const info: MicrosoftDeviceCodeState = {
+        pollId: data.pollId,
+        userCode: data.userCode,
+        verificationUri: data.verificationUri || 'https://microsoft.com/devicelogin',
+      };
+      setDeviceCodeInfo(info);
+
+      const pollMs = Math.max(3000, Number(data.interval || 5) * 1000);
+      msDevicePollRef.current = window.setInterval(async () => {
+        try {
+          const pollRes = await fetch('/api/auth/microsoft/device-poll', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pollId: info.pollId }),
+          });
+          const pollData = await pollRes.json();
+          if (pollData?.status === 'pending') {
+            return;
+          }
+          stopDevicePolling();
+          if (pollRes.ok && pollData?.status === 'authenticated' && pollData?.sessionToken) {
+            const sessionUser = setMicrosoftSession(pollData.sessionToken, pollData.user);
+            setDeviceCodeInfo(null);
+            setUser(sessionUser);
+            setHasGmailToken(false);
+            setAuthError(null);
+            setIsSigningIn(false);
+            setSigningInProvider(null);
+            notify(
+              `Signed in with Microsoft (${sessionUser.email || sessionUser.displayName}).`,
+              'success'
+            );
+            return;
+          }
+          const errMsg = pollData?.error || 'Microsoft sign-in code expired or was declined.';
+          setDeviceCodeInfo(null);
+          setAuthError(errMsg);
+          notify(errMsg, 'error');
+          setIsSigningIn(false);
+          setSigningInProvider(null);
+        } catch {
+          // Transient poll network error; retry on next tick
+        }
+      }, pollMs);
+    } catch (err: any) {
+      const message = err?.message || 'Failed to start Microsoft Device Code sign-in.';
+      setAuthError(message);
+      notify(message, 'error');
+      setIsSigningIn(false);
+      setSigningInProvider(null);
+    }
+  };
+
   const handleSignOut = async () => {
+    stopDevicePolling();
+    setDeviceCodeInfo(null);
     await signOutClinician();
     setUser(null);
     setHasGmailToken(false);
@@ -369,6 +475,9 @@ export default function App() {
       <ClinicianSignInScreen
         onSignInGoogle={() => void handleSignIn(false)}
         onSignInMicrosoft={() => void handleMicrosoftSignIn()}
+        onStartMicrosoftDeviceCode={() => void handleStartMicrosoftDeviceCode()}
+        onCancelMicrosoftDeviceCode={handleCancelMicrosoftDeviceCode}
+        deviceCodeInfo={deviceCodeInfo}
         isSigningIn={isSigningIn}
         signingInProvider={signingInProvider}
         microsoftConfigured={authProviders.microsoftConfigured}
@@ -566,6 +675,7 @@ export default function App() {
                   patients={patients}
                   authorizations={authorizations}
                   rates={rates}
+                  dsm5Codes={dsm5Codes}
                   onNavigate={setActiveTab}
                   onStartSuperbillFromAppointment={handleStartSuperbillFromAppointment}
                   onStartSuperbillForPatient={handleStartSuperbillForPatient}
@@ -611,12 +721,31 @@ export default function App() {
                   patients={patients}
                   authorizations={authorizations}
                   rates={rates}
+                  dsm5Codes={dsm5Codes}
                   settings={settings}
                   initialClaimId={selectedClaimId}
                   draftSeed={draftSuperbillSeed}
                   onClearDraftSeed={() => setDraftSuperbillSeed(null)}
                   onRefreshAll={refreshAllData}
                   onPreviewPdf={setPdfModal}
+                  onNotify={notify}
+                />
+              )}
+
+              {activeTab === 'dsm5' && (
+                <Dsm5CatalogView
+                  dsm5Codes={dsm5Codes}
+                  claims={claims}
+                  onOpenClaim={handleOpenClaim}
+                  onRefreshAll={refreshAllData}
+                  onNotify={notify}
+                />
+              )}
+
+              {activeTab === 'chat' && (
+                <BillingChatView
+                  messages={chatMessages}
+                  onChangeMessages={setChatMessages}
                   onNotify={notify}
                 />
               )}

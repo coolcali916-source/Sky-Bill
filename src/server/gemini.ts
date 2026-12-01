@@ -233,3 +233,53 @@ Convert each MM/DD appointment date into YYYY-MM-DD using the year from the emai
       : [],
   };
 }
+
+export interface BillingChatTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export async function sendBillingChatMessage(params: {
+  history: BillingChatTurn[];
+  message: string;
+  mode?: 'standard' | 'fast';
+  workspaceContext: string;
+}): Promise<{ reply: string; model: string }> {
+  const ai = getAiClient();
+  const model = params.mode === 'fast' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+
+  const systemInstruction = `You are the SkyBill Clinical Billing & TRICARE West Specialist Assistant for Dr. Jason Smith, PsyD (Sky Therapist MSO LLC, NPI 1689363368, TIN 923614318, Sacramento, CA).
+
+Your role:
+- Help the clinician look up September 2026 TRICARE West rates (Med Management 60% CMS track vs Therapy $65/hr flat track), CPT codes, telehealth modifiers (Modifier 95, POS 02/10), ICD-10 diagnosis pairing, TriWest authorization rules, and portal.skytherapist.io claim preparation.
+- Reference the live workspace data provided below when answering questions about current patients, authorizations, appointments, or claims.
+- Keep answers concise, clinically accurate, and actionable. Use plain language and clear bullet points when listing codes, payouts, or action steps.
+- Never fabricate patient records, claim numbers, or authorization numbers that are not present in the live workspace data.
+
+Live SkyBill Workspace Context:
+${params.workspaceContext}`;
+
+  const formattedHistory = params.history
+    .filter((turn) => (turn.role === 'user' || turn.role === 'model') && turn.text.trim())
+    .slice(-24)
+    .map((turn) => ({
+      role: turn.role,
+      parts: [{ text: turn.text.trim() }],
+    }));
+
+  const chat = ai.chats.create({
+    model,
+    history: formattedHistory,
+    config: {
+      systemInstruction,
+    },
+  });
+
+  const response = await chat.sendMessage({ message: params.message.trim() });
+  const reply = (response.text || '').trim();
+  if (!reply) {
+    throw new Error('Gemini returned an empty response. Please try again.');
+  }
+  return { reply, model };
+}
+

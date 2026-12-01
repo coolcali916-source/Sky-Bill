@@ -1,30 +1,42 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  ClipboardList,
   Copy,
   Download,
   ExternalLink,
   Plus,
   Printer,
+  RefreshCw,
   Save,
   Trash2,
 } from 'lucide-react';
 import { apiDownloadFile, apiJson } from '../lib/api.ts';
+import {
+  DEFAULT_DSM5_CATALOG,
+  formatTreatmentPlansForSuperbill,
+  generateBasicTreatmentPlan,
+  normalizeDsm5Code,
+} from '../shared/dsm5Catalog.ts';
 import type {
   Appointment,
   Authorization,
   Claim,
   ClaimLineItem,
+  ClaimTreatmentPlan,
+  Dsm5CodeEntry,
   Patient,
   ProviderSettings,
   RateSheetEntry,
 } from '../types/skybill.ts';
+import { Dsm5CodeSelector } from './Dsm5CodeSelector.tsx';
 
 interface SuperbillBuilderViewProps {
   claims: Claim[];
   patients: Patient[];
   authorizations: Authorization[];
   rates: RateSheetEntry[];
+  dsm5Codes: Dsm5CodeEntry[];
   settings: ProviderSettings | null;
   initialClaimId: number | null;
   draftSeed: { patientId: number; appointment?: Appointment; authorization?: Authorization } | null;
@@ -73,11 +85,47 @@ function computeLinePricing(
   };
 }
 
+function syncPlansForCodes(
+  slots: Array<{ slot: 'A' | 'B' | 'C' | 'D'; code: string }>,
+  authorizedAppointments: number,
+  existingPlans: ClaimTreatmentPlan[],
+  catalog: Dsm5CodeEntry[],
+  rescaleExisting = false
+): ClaimTreatmentPlan[] {
+  const visits = Math.max(1, Math.min(120, Math.round(authorizedAppointments || 12)));
+  return slots
+    .map(({ slot, code }) => ({ slot, code: normalizeDsm5Code(code) }))
+    .filter((s) => Boolean(s.code))
+    .map(({ slot, code }) => {
+      const prev = existingPlans.find(
+        (p) => p.slot === slot && normalizeDsm5Code(p.dsm5Code) === code
+      );
+      if (prev && !rescaleExisting && prev.authorizedAppointments === visits) {
+        return prev;
+      }
+      const fresh = generateBasicTreatmentPlan({
+        slot,
+        code,
+        authorizedAppointments: visits,
+        catalog,
+      });
+      if (prev && rescaleExisting) {
+        return {
+          ...fresh,
+          primaryGoal: prev.primaryGoal || fresh.primaryGoal,
+          dischargeCriteria: prev.dischargeCriteria || fresh.dischargeCriteria,
+        };
+      }
+      return fresh;
+    });
+}
+
 export function SuperbillBuilderView({
   claims,
   patients,
   authorizations,
   rates,
+  dsm5Codes,
   settings,
   initialClaimId,
   draftSeed,
@@ -86,6 +134,7 @@ export function SuperbillBuilderView({
   onPreviewPdf,
   onNotify,
 }: SuperbillBuilderViewProps) {
+  const catalog = dsm5Codes.length > 0 ? dsm5Codes : DEFAULT_DSM5_CATALOG;
   const rateMap = useMemo(() => new Map(rates.map((r) => [r.cptCode, r])), [rates]);
   const therapyRate = settings?.therapyHourlyRate ?? 65;
   const medMgmtPct = settings?.medMgmtPayoutPercent ?? 60;
@@ -100,6 +149,7 @@ export function SuperbillBuilderView({
   // Editable form state
   const [patientId, setPatientId] = useState<number>(patients[0]?.id || 0);
   const [authorizationId, setAuthorizationId] = useState<number | null>(null);
+  const [authorizedAppointments, setAuthorizedAppointments] = useState<number>(12);
   const [rateTrack, setRateTrack] = useState<'therapy_65' | 'med_mgmt_60'>('therapy_65');
   const [groupNumber, setGroupNumber] = useState('');
   const [authNumber, setAuthNumber] = useState('');
@@ -107,6 +157,7 @@ export function SuperbillBuilderView({
   const [secondaryIcd10, setSecondaryIcd10] = useState('');
   const [additionalIcd101, setAdditionalIcd101] = useState('');
   const [additionalIcd102, setAdditionalIcd102] = useState('');
+  const [treatmentPlans, setTreatmentPlans] = useState<ClaimTreatmentPlan[]>([]);
   const [treatmentProgress, setTreatmentProgress] = useState('');
   const [providerSignature, setProviderSignature] = useState(
     settings?.renderingProviderName || 'Dr. Jason Smith, PsyD'
@@ -118,10 +169,36 @@ export function SuperbillBuilderView({
   const [portalSyncStatus, setPortalSyncStatus] = useState<Claim['portalSyncStatus']>('not_synced');
   const [lineItems, setLineItems] = useState<ClaimLineItem[]>([]);
 
+  const resolvePatientAuthVisits = (pid: number, authId?: number | null): number => {
+    const auth =
+      (authId ? authorizations.find((a) => a.id === authId) : undefined) ||
+      authorizations.find((a) => a.patientId === pid);
+    return Math.max(1, Number(auth?.visitsAuthorized || 12));
+  };
+
   const loadExistingClaim = (claim: Claim) => {
+    const visits =
+      claim.authorizedAppointments && claim.authorizedAppointments > 0
+        ? claim.authorizedAppointments
+        : resolvePatientAuthVisits(claim.patientId, claim.authorizationId);
+    const slots: Array<{ slot: 'A' | 'B' | 'C' | 'D'; code: string }> = [
+      { slot: 'A', code: claim.primaryIcd10 },
+      { slot: 'B', code: claim.secondaryIcd10 },
+      { slot: 'C', code: claim.additionalIcd101 },
+      { slot: 'D', code: claim.additionalIcd102 },
+    ];
+    const resolvedPlans = syncPlansForCodes(
+      slots,
+      visits,
+      claim.treatmentPlans || [],
+      catalog,
+      false
+    );
+
     setSelectedId(claim.id);
     setPatientId(claim.patientId);
     setAuthorizationId(claim.authorizationId);
+    setAuthorizedAppointments(visits);
     setRateTrack(claim.rateTrack);
     setGroupNumber(claim.groupNumber);
     setAuthNumber(claim.authNumber);
@@ -129,6 +206,7 @@ export function SuperbillBuilderView({
     setSecondaryIcd10(claim.secondaryIcd10);
     setAdditionalIcd101(claim.additionalIcd101);
     setAdditionalIcd102(claim.additionalIcd102);
+    setTreatmentPlans(resolvedPlans);
     setTreatmentProgress(claim.treatmentProgress);
     setProviderSignature(claim.providerSignature || settings?.renderingProviderName || 'Dr. Jason Smith, PsyD');
     setCertificationDate(claim.certificationDate || formatUsDate());
@@ -142,22 +220,38 @@ export function SuperbillBuilderView({
   const initNewClaim = (pid: number, appt?: Appointment, auth?: Authorization) => {
     const p = patients.find((x) => x.id === pid) || patients[0];
     const resolvedAuth = auth || authorizations.find((a) => a.patientId === p?.id) || null;
+    const visits = Math.max(1, Number(resolvedAuth?.visitsAuthorized || 12));
     const track = settings?.defaultRateTrack || 'therapy_65';
     const cpt = appt?.cptCode || '90834';
     const pricing = computeLinePricing(cpt, track, rateMap, therapyRate, medMgmtPct);
+    const pCode = p?.primaryIcd10 || '';
+    const sCode = p?.secondaryIcd10 || '';
+    const initialPlans = syncPlansForCodes(
+      [
+        { slot: 'A', code: pCode },
+        { slot: 'B', code: sCode },
+      ],
+      visits,
+      [],
+      catalog
+    );
 
     setSelectedId('new');
     setPatientId(p?.id || 0);
     setAuthorizationId(resolvedAuth?.id ?? null);
+    setAuthorizedAppointments(visits);
     setRateTrack(track);
     setGroupNumber(p?.groupNumber || (resolvedAuth?.dmisCode ? `DMIS ${resolvedAuth.dmisCode}` : ''));
     setAuthNumber(resolvedAuth?.triwestRefNumber || '');
-    setPrimaryIcd10(p?.primaryIcd10 || '');
-    setSecondaryIcd10(p?.secondaryIcd10 || '');
+    setPrimaryIcd10(pCode);
+    setSecondaryIcd10(sCode);
     setAdditionalIcd101('');
     setAdditionalIcd102('');
+    setTreatmentPlans(initialPlans);
     setTreatmentProgress(
-      `Completed telehealth behavioral health session (${cpt}). Reviewed clinical symptoms, coping progress, and updated treatment plan goals under TriWest authorization.`
+      initialPlans.length > 0
+        ? formatTreatmentPlansForSuperbill(initialPlans, cpt)
+        : `Completed telehealth behavioral health session (${cpt}). Reviewed clinical symptoms, coping progress, and updated treatment plan goals under TriWest authorization.`
     );
     setProviderSignature(settings?.renderingProviderName || 'Dr. Jason Smith, PsyD');
     setCertificationDate(formatUsDate(appt?.appointmentDate));
@@ -199,14 +293,110 @@ export function SuperbillBuilderView({
     }
   }, [initialClaimId, draftSeed]);
 
+  const handleDsm5SlotChange = (slot: 'A' | 'B' | 'C' | 'D', nextCode: string) => {
+    const nextA = slot === 'A' ? nextCode : primaryIcd10;
+    const nextB = slot === 'B' ? nextCode : secondaryIcd10;
+    const nextC = slot === 'C' ? nextCode : additionalIcd101;
+    const nextD = slot === 'D' ? nextCode : additionalIcd102;
+    if (slot === 'A') setPrimaryIcd10(nextCode);
+    if (slot === 'B') setSecondaryIcd10(nextCode);
+    if (slot === 'C') setAdditionalIcd101(nextCode);
+    if (slot === 'D') setAdditionalIcd102(nextCode);
+
+    setTreatmentPlans((prev) =>
+      syncPlansForCodes(
+        [
+          { slot: 'A', code: nextA },
+          { slot: 'B', code: nextB },
+          { slot: 'C', code: nextC },
+          { slot: 'D', code: nextD },
+        ],
+        authorizedAppointments,
+        prev,
+        catalog,
+        false
+      )
+    );
+  };
+
+  const handleAuthorizedVisitsChange = (nextVisitsRaw: number) => {
+    const nextVisits = Math.max(1, Math.min(120, Math.round(nextVisitsRaw || 1)));
+    setAuthorizedAppointments(nextVisits);
+    setTreatmentPlans((prev) =>
+      syncPlansForCodes(
+        [
+          { slot: 'A', code: primaryIcd10 },
+          { slot: 'B', code: secondaryIcd10 },
+          { slot: 'C', code: additionalIcd101 },
+          { slot: 'D', code: additionalIcd102 },
+        ],
+        nextVisits,
+        prev,
+        catalog,
+        true
+      )
+    );
+  };
+
+  const handleUpdateTreatmentPlan = (
+    slot: 'A' | 'B' | 'C' | 'D',
+    patch: Partial<ClaimTreatmentPlan>
+  ) => {
+    setTreatmentPlans((prev) =>
+      prev.map((p) => (p.slot === slot ? { ...p, ...patch } : p))
+    );
+  };
+
+  const handleUpdatePhase = (
+    slot: 'A' | 'B' | 'C' | 'D',
+    phaseIdx: number,
+    patch: { sessionRange?: string; phaseTitle?: string; focus?: string }
+  ) => {
+    setTreatmentPlans((prev) =>
+      prev.map((p) => {
+        if (p.slot !== slot) return p;
+        return {
+          ...p,
+          sessionPhases: p.sessionPhases.map((ph, idx) =>
+            idx === phaseIdx ? { ...ph, ...patch } : ph
+          ),
+        };
+      })
+    );
+  };
+
+  const handleResetPlanSlot = (slot: 'A' | 'B' | 'C' | 'D', code: string) => {
+    const regenerated = generateBasicTreatmentPlan({
+      slot,
+      code,
+      authorizedAppointments,
+      catalog,
+    });
+    setTreatmentPlans((prev) => prev.map((p) => (p.slot === slot ? regenerated : p)));
+    onNotify(`Regenerated ${code} treatment plan for ${authorizedAppointments} authorized visits.`, 'success');
+  };
+
+  const handleApplyPlansToSuperbillProgress = () => {
+    const primaryCpt = lineItems[0]?.cptCode || '90834';
+    const summary = formatTreatmentPlansForSuperbill(treatmentPlans, primaryCpt);
+    setTreatmentProgress(summary);
+    onNotify('Applied DSM-5 treatment plan summary into Superbill Treatment Progress field.', 'success');
+  };
+
   const handlePatientSelect = (nextPid: number) => {
     setPatientId(nextPid);
     const p = patients.find((x) => x.id === nextPid);
     const a = authorizations.find((x) => x.patientId === nextPid);
+    const visits = Math.max(1, Number(a?.visitsAuthorized || 12));
+    setAuthorizedAppointments(visits);
+    const pCode = p?.primaryIcd10 || '';
+    const sCode = p?.secondaryIcd10 || '';
     if (p) {
       setGroupNumber(p.groupNumber || (a?.dmisCode ? `DMIS ${a.dmisCode}` : ''));
-      setPrimaryIcd10(p.primaryIcd10 || '');
-      setSecondaryIcd10(p.secondaryIcd10 || '');
+      setPrimaryIcd10(pCode);
+      setSecondaryIcd10(sCode);
+      setAdditionalIcd101('');
+      setAdditionalIcd102('');
     }
     if (a) {
       setAuthorizationId(a.id);
@@ -216,6 +406,17 @@ export function SuperbillBuilderView({
       setAuthorizationId(null);
       setAuthNumber('');
     }
+    setTreatmentPlans(
+      syncPlansForCodes(
+        [
+          { slot: 'A', code: pCode },
+          { slot: 'B', code: sCode },
+        ],
+        visits,
+        [],
+        catalog
+      )
+    );
   };
 
   const handleRateTrackSwitch = (nextTrack: 'therapy_65' | 'med_mgmt_60') => {
@@ -301,6 +502,7 @@ export function SuperbillBuilderView({
       const payload = {
         patientId,
         authorizationId,
+        authorizedAppointments,
         rateTrack,
         renderingProvider: settings?.renderingProviderName || 'Dr. Jason Smith, PsyD',
         practiceName: settings?.practiceName || 'Sky Therapist MSO LLC',
@@ -314,6 +516,7 @@ export function SuperbillBuilderView({
         secondaryIcd10,
         additionalIcd101,
         additionalIcd102,
+        treatmentPlans,
         treatmentProgress,
         providerSignature,
         certificationDate,
@@ -402,8 +605,17 @@ export function SuperbillBuilderView({
       `Provider: ${settings?.renderingProviderName} | Practice: ${settings?.practiceName}`,
       `NPI: ${settings?.npi} | TIN: ${settings?.tin} | Phone: ${settings?.phone}`,
       `Patient: ${activePatient?.fullName || ''} | DOB: ${activePatient?.dob || ''} | DBN: ${activePatient?.dbnId || ''}`,
-      `Insurance: ${activePatient?.insurancePlan || 'TRICARE West'} | Group: ${groupNumber} | Auth #: ${authNumber}`,
-      `ICD-10: ${[primaryIcd10, secondaryIcd10, additionalIcd101, additionalIcd102].filter(Boolean).join(', ')}`,
+      `Insurance: ${activePatient?.insurancePlan || 'TRICARE West'} | Group: ${groupNumber} | Auth #: ${authNumber} (${authorizedAppointments} authorized visits)`,
+      `DSM-5 / ICD-10: ${[primaryIcd10, secondaryIcd10, additionalIcd101, additionalIcd102].filter(Boolean).join(', ')}`,
+      ...(treatmentPlans.length > 0
+        ? [
+            `DSM-5 Basic Treatment Plans (${authorizedAppointments} Authorized Visits):`,
+            ...treatmentPlans.map(
+              (tp) =>
+                `  - [Dx ${tp.slot}] ${tp.dsm5Code} (${tp.dsm5Label}): ${tp.modality} | ${tp.frequency} | Measure: ${tp.measurementTool} | Goal: ${tp.primaryGoal}`
+            ),
+          ]
+        : []),
       `Procedures:`,
       ...lineItems.map(
         (li) =>
@@ -619,49 +831,263 @@ export function SuperbillBuilderView({
             </div>
           )}
 
-          {/* Diagnosis Codes */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-4 border-t border-slate-200">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Primary ICD-10 (A)
-              </label>
-              <input
+          {/* DSM-5 / ICD-10-CM Diagnosis Codes */}
+          <div className="pt-4 border-t border-slate-200 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900">
+                  DSM-5 / ICD-10-CM Diagnosis Codes
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Adding any DSM-5 code below automatically builds a phased basic treatment plan scaled to this claim&apos;s authorized appointments.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="text-xs font-medium text-slate-700 whitespace-nowrap">
+                  Authorized Visits:
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={authorizedAppointments}
+                  onChange={(e) => handleAuthorizedVisitsChange(Number(e.target.value))}
+                  className="w-16 px-2 py-1 text-xs font-mono text-center border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                />
+                {(() => {
+                  const linkedAuth =
+                    (authorizationId
+                      ? authorizations.find((a) => a.id === authorizationId)
+                      : undefined) || authorizations.find((a) => a.patientId === patientId);
+                  if (!linkedAuth || !linkedAuth.visitsAuthorized) return null;
+                  if (linkedAuth.visitsAuthorized === authorizedAppointments) {
+                    return (
+                      <span className="text-[11px] font-mono text-emerald-700">
+                        Matches Auth ({linkedAuth.visitsAuthorized})
+                      </span>
+                    );
+                  }
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => handleAuthorizedVisitsChange(linkedAuth.visitsAuthorized)}
+                      className="text-[11px] font-medium text-[#0369A1] hover:underline whitespace-nowrap"
+                    >
+                      Use Auth ({linkedAuth.visitsAuthorized})
+                    </button>
+                  );
+                })()}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <Dsm5CodeSelector
+                label="Primary DSM-5 / ICD-10 (A)"
                 value={primaryIcd10}
-                onChange={(e) => setPrimaryIcd10(e.target.value)}
-                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
-                placeholder="R45.82"
+                onChange={(code) => handleDsm5SlotChange('A', code)}
+                dsm5Codes={catalog}
+                placeholder="F43.12, R45.82..."
               />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Secondary ICD-10 (B)
-              </label>
-              <input
+              <Dsm5CodeSelector
+                label="Secondary DSM-5 / ICD-10 (B)"
                 value={secondaryIcd10}
-                onChange={(e) => setSecondaryIcd10(e.target.value)}
-                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
-                placeholder="F41.1"
+                onChange={(code) => handleDsm5SlotChange('B', code)}
+                dsm5Codes={catalog}
+                placeholder="F41.1, F32.1..."
               />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Additional ICD-10 (C)
-              </label>
-              <input
+              <Dsm5CodeSelector
+                label="Additional DSM-5 / ICD-10 (C)"
                 value={additionalIcd101}
-                onChange={(e) => setAdditionalIcd101(e.target.value)}
-                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
+                onChange={(code) => handleDsm5SlotChange('C', code)}
+                dsm5Codes={catalog}
+                placeholder="G47.00, F43.23..."
+              />
+              <Dsm5CodeSelector
+                label="Additional DSM-5 / ICD-10 (D)"
+                value={additionalIcd102}
+                onChange={(code) => handleDsm5SlotChange('D', code)}
+                dsm5Codes={catalog}
+                placeholder="Optional 4th code"
               />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Additional ICD-10 (D)
-              </label>
-              <input
-                value={additionalIcd102}
-                onChange={(e) => setAdditionalIcd102(e.target.value)}
-                className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded"
-              />
+
+            {/* Per-DSM-5 Basic Treatment Plans (Auto-scaled to Authorized Appointments) */}
+            <div className="bg-slate-50/80 border border-slate-200 rounded-md p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ClipboardList className="w-4 h-4 text-[#0369A1] shrink-0" />
+                  <div>
+                    <h3 className="font-display text-xs font-semibold text-slate-900">
+                      Basic Treatment Plans by DSM-5 Code ({treatmentPlans.length}{' '}
+                      {treatmentPlans.length === 1 ? 'Code' : 'Codes'} · {authorizedAppointments}{' '}
+                      Authorized {authorizedAppointments === 1 ? 'Appointment' : 'Appointments'})
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Each DSM-5 diagnosis added to this claim receives an editable session-phased treatment plan saved with the claim.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {[6, 12, 16, 24, 30].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleAuthorizedVisitsChange(preset)}
+                      className={`px-2 py-0.5 text-[11px] font-mono rounded border transition-colors ${
+                        authorizedAppointments === preset
+                          ? 'bg-[#0369A1] text-white border-[#0369A1]'
+                          : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      {preset}v
+                    </button>
+                  ))}
+                  {treatmentPlans.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleApplyPlansToSuperbillProgress}
+                      className="ml-1 px-2.5 py-1 text-[11px] font-medium text-white bg-[#0369A1] rounded hover:bg-[#075985] whitespace-nowrap"
+                    >
+                      Insert into Superbill Progress
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {treatmentPlans.length === 0 ? (
+                <div className="p-4 bg-white border border-dashed border-slate-300 rounded text-xs text-slate-500 text-center">
+                  Select a DSM-5 code above (Slots A–D) to automatically generate a basic treatment plan scaled to {authorizedAppointments} authorized appointments.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {treatmentPlans.map((plan) => (
+                    <div
+                      key={`${plan.slot}-${plan.dsm5Code}`}
+                      className="bg-white border border-slate-200 rounded-md p-4 space-y-3"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-mono font-semibold text-slate-500">
+                              Dx {plan.slot}
+                            </span>
+                            <span className="font-mono font-bold text-[#0369A1]">
+                              {plan.dsm5Code}
+                            </span>
+                            <span className="font-semibold text-slate-900">{plan.dsm5Label}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            {plan.category} · Outcome Tool: <span className="font-mono text-slate-700">{plan.measurementTool}</span> · Scaled to{' '}
+                            <span className="font-mono font-medium text-slate-800">
+                              {plan.authorizedAppointments} authorized visits
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleResetPlanSlot(plan.slot, plan.dsm5Code)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 shrink-0"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Reset Template
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            Clinical Modality
+                          </label>
+                          <input
+                            value={plan.modality}
+                            onChange={(e) =>
+                              handleUpdateTreatmentPlan(plan.slot, { modality: e.target.value })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            Session Cadence / Frequency
+                          </label>
+                          <input
+                            value={plan.frequency}
+                            onChange={(e) =>
+                              handleUpdateTreatmentPlan(plan.slot, { frequency: e.target.value })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                          />
+                        </div>
+                        <div className="md:col-span-2">
+                          <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                            Primary Measurable Treatment Goal
+                          </label>
+                          <input
+                            value={plan.primaryGoal}
+                            onChange={(e) =>
+                              handleUpdateTreatmentPlan(plan.slot, { primaryGoal: e.target.value })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-semibold text-slate-700">
+                          Session Roadmap ({plan.authorizedAppointments} Authorized Appointments)
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          {plan.sessionPhases.map((phase, pIdx) => (
+                            <div
+                              key={pIdx}
+                              className="p-2.5 bg-slate-50/70 border border-slate-200 rounded space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <input
+                                  value={phase.phaseTitle}
+                                  onChange={(e) =>
+                                    handleUpdatePhase(plan.slot, pIdx, {
+                                      phaseTitle: e.target.value,
+                                    })
+                                  }
+                                  className="flex-1 text-xs font-semibold text-slate-900 bg-transparent border-b border-transparent focus:border-[#0369A1] focus:outline-none"
+                                />
+                                <span className="font-mono text-[11px] font-semibold text-[#0369A1] shrink-0">
+                                  {phase.sessionRange}
+                                </span>
+                              </div>
+                              <textarea
+                                rows={2}
+                                value={phase.focus}
+                                onChange={(e) =>
+                                  handleUpdatePhase(plan.slot, pIdx, { focus: e.target.value })
+                                }
+                                className="w-full text-[11px] text-slate-600 bg-white px-2 py-1 border border-slate-200 rounded focus:outline-none focus:border-[#0369A1] leading-relaxed"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Discharge / Re-Authorization Criteria
+                        </label>
+                        <input
+                          value={plan.dischargeCriteria}
+                          onChange={(e) =>
+                            handleUpdateTreatmentPlan(plan.slot, {
+                              dischargeCriteria: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 

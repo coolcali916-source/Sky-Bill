@@ -1,14 +1,21 @@
 import fs from 'fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
+import {
+  DEFAULT_DSM5_CATALOG,
+  generateBasicTreatmentPlan,
+  normalizeDsm5Code,
+} from '../shared/dsm5Catalog.ts';
 import type {
   Appointment,
   Authorization,
   AuthorizedServiceRange,
   Claim,
   ClaimLineItem,
+  ClaimTreatmentPlan,
   CommunicationLog,
   DashboardSummary,
+  Dsm5CodeEntry,
   EmailSyncLog,
   Patient,
   ProviderSettings,
@@ -205,13 +212,41 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS dsm5_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    dsm5_label TEXT NOT NULL,
+    category TEXT NOT NULL,
+    modality TEXT NOT NULL,
+    measurement_tool TEXT NOT NULL,
+    default_frequency TEXT NOT NULL,
+    core_goals_json TEXT NOT NULL DEFAULT '[]',
+    core_interventions_json TEXT NOT NULL DEFAULT '[]',
+    discharge_criteria TEXT NOT NULL DEFAULT '',
+    is_custom INTEGER NOT NULL DEFAULT 0
+  );
+
   CREATE INDEX IF NOT EXISTS idx_authorizations_patient ON authorizations(patient_id);
   CREATE INDEX IF NOT EXISTS idx_appointments_patient ON appointments(patient_id);
   CREATE INDEX IF NOT EXISTS idx_appointments_date ON appointments(appointment_date);
   CREATE INDEX IF NOT EXISTS idx_claims_patient ON claims(patient_id);
   CREATE INDEX IF NOT EXISTS idx_claim_lines_claim ON claim_line_items(claim_id);
   CREATE INDEX IF NOT EXISTS idx_comms_patient ON communications(patient_id);
+  CREATE INDEX IF NOT EXISTS idx_dsm5_category ON dsm5_codes(category);
 `);
+
+// Safe incremental schema migrations for existing SQLite files
+function ensureClaimColumns() {
+  const cols = db.prepare('PRAGMA table_info(claims)').all() as Array<{ name: string }>;
+  const names = new Set(cols.map((c) => c.name));
+  if (!names.has('authorized_appointments')) {
+    db.exec('ALTER TABLE claims ADD COLUMN authorized_appointments INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!names.has('treatment_plans_json')) {
+    db.exec("ALTER TABLE claims ADD COLUMN treatment_plans_json TEXT NOT NULL DEFAULT '[]'");
+  }
+}
+ensureClaimColumns();
 
 function seedInitialData() {
   // 1. Provider settings (Dr. Jason Smith — Sky Therapist MSO LLC)
@@ -476,6 +511,76 @@ function seedInitialData() {
       );
     });
   }
+
+  // 4. Seed DSM-5 / ICD-10-CM clinical reference catalog
+  const dsmCount = db.prepare('SELECT COUNT(*) as c FROM dsm5_codes').get() as { c: number };
+  if (dsmCount.c === 0) {
+    const insertDsm = db.prepare(`
+      INSERT OR IGNORE INTO dsm5_codes (
+        code, dsm5_label, category, modality, measurement_tool, default_frequency,
+        core_goals_json, core_interventions_json, discharge_criteria, is_custom
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    `);
+    runTransaction(() => {
+      for (const entry of DEFAULT_DSM5_CATALOG) {
+        insertDsm.run(
+          entry.code,
+          entry.dsm5Label,
+          entry.category,
+          entry.modality,
+          entry.measurementTool,
+          entry.defaultFrequency,
+          JSON.stringify(entry.coreGoals),
+          JSON.stringify(entry.coreInterventions),
+          entry.dischargeCriteria
+        );
+      }
+    });
+  }
+
+  // 5. Backfill authorized_appointments & per-DSM-5 treatment plans for existing claims missing them
+  const existingClaims = db.prepare(`
+    SELECT c.id, c.authorization_id, c.patient_id, c.authorized_appointments, c.treatment_plans_json,
+           c.primary_icd10, c.secondary_icd10, c.additional_icd10_1, c.additional_icd10_2,
+           COALESCE(a.visits_authorized, (SELECT visits_authorized FROM authorizations WHERE patient_id = c.patient_id ORDER BY id DESC LIMIT 1), 12) as resolved_visits
+    FROM claims c
+    LEFT JOIN authorizations a ON a.id = c.authorization_id
+  `).all() as Array<any>;
+
+  for (const row of existingClaims) {
+    let parsedPlans: ClaimTreatmentPlan[] = [];
+    try {
+      parsedPlans = JSON.parse(row.treatment_plans_json || '[]');
+    } catch {
+      parsedPlans = [];
+    }
+    const visits = Number(row.authorized_appointments || 0) > 0
+      ? Number(row.authorized_appointments)
+      : Math.max(1, Number(row.resolved_visits || 12));
+
+    const rawSlots: Array<{ slot: 'A' | 'B' | 'C' | 'D'; code: string }> = [
+      { slot: 'A', code: String(row.primary_icd10 || '').trim() },
+      { slot: 'B', code: String(row.secondary_icd10 || '').trim() },
+      { slot: 'C', code: String(row.additional_icd10_1 || '').trim() },
+      { slot: 'D', code: String(row.additional_icd10_2 || '').trim() },
+    ];
+    const slots = rawSlots.filter((s) => Boolean(s.code));
+
+    if (parsedPlans.length === 0 && slots.length > 0) {
+      const generated = slots.map((s) =>
+        generateBasicTreatmentPlan({
+          slot: s.slot,
+          code: s.code,
+          authorizedAppointments: visits,
+        })
+      );
+      db.prepare(
+        'UPDATE claims SET authorized_appointments = ?, treatment_plans_json = ? WHERE id = ?'
+      ).run(visits, JSON.stringify(generated), row.id);
+    } else if (Number(row.authorized_appointments || 0) === 0 && visits > 0) {
+      db.prepare('UPDATE claims SET authorized_appointments = ? WHERE id = ?').run(visits, row.id);
+    }
+  }
 }
 
 seedInitialData();
@@ -608,6 +713,13 @@ function mapClaimLineItem(row: any): ClaimLineItem {
 }
 
 function mapClaim(row: any, lineItems: ClaimLineItem[]): Claim {
+  let treatmentPlans: ClaimTreatmentPlan[] = [];
+  try {
+    const parsed = JSON.parse(row.treatment_plans_json || '[]');
+    if (Array.isArray(parsed)) treatmentPlans = parsed;
+  } catch {
+    treatmentPlans = [];
+  }
   return {
     id: row.id,
     claimNumber: row.claim_number,
@@ -618,6 +730,7 @@ function mapClaim(row: any, lineItems: ClaimLineItem[]): Claim {
     patientDbn: row.patient_dbn,
     patientSponsorSsn: row.patient_sponsor_ssn,
     authorizationId: row.authorization_id ?? null,
+    authorizedAppointments: Number(row.authorized_appointments || 0),
     rateTrack: row.rate_track,
     renderingProvider: row.rendering_provider,
     practiceName: row.practice_name,
@@ -631,6 +744,7 @@ function mapClaim(row: any, lineItems: ClaimLineItem[]): Claim {
     secondaryIcd10: row.secondary_icd10,
     additionalIcd101: row.additional_icd10_1,
     additionalIcd102: row.additional_icd10_2,
+    treatmentPlans,
     treatmentProgress: row.treatment_progress,
     providerSignature: row.provider_signature,
     certificationDate: row.certification_date,
@@ -702,6 +816,131 @@ export function getRateSheet(): RateSheetEntry[] {
     providerPayout: Number(r.provider_payout),
     effectiveDate: r.effective_date,
   }));
+}
+
+function mapDsm5Row(r: any): Dsm5CodeEntry {
+  let coreGoals: string[] = [];
+  let coreInterventions: string[] = [];
+  try {
+    coreGoals = JSON.parse(r.core_goals_json || '[]');
+  } catch {
+    coreGoals = [];
+  }
+  try {
+    coreInterventions = JSON.parse(r.core_interventions_json || '[]');
+  } catch {
+    coreInterventions = [];
+  }
+  return {
+    id: r.id,
+    code: r.code,
+    dsm5Label: r.dsm5_label,
+    category: r.category,
+    modality: r.modality,
+    measurementTool: r.measurement_tool,
+    defaultFrequency: r.default_frequency,
+    coreGoals,
+    coreInterventions,
+    dischargeCriteria: r.discharge_criteria || '',
+    isCustom: Boolean(r.is_custom),
+  };
+}
+
+export function listDsm5Codes(filters?: { search?: string; category?: string }): Dsm5CodeEntry[] {
+  const clauses: string[] = [];
+  const params: any[] = [];
+  if (filters?.category && filters.category !== 'all') {
+    clauses.push('category = ?');
+    params.push(filters.category);
+  }
+  if (filters?.search && filters.search.trim()) {
+    const q = `%${filters.search.trim().toLowerCase()}%`;
+    clauses.push('(LOWER(code) LIKE ? OR LOWER(dsm5_label) LIKE ? OR LOWER(category) LIKE ? OR LOWER(modality) LIKE ?)');
+    params.push(q, q, q, q);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = db.prepare(`SELECT * FROM dsm5_codes ${where} ORDER BY category ASC, code ASC`).all(...params);
+  return rows.map(mapDsm5Row);
+}
+
+export function upsertDsm5Code(input: {
+  code: string;
+  dsm5Label: string;
+  category: string;
+  modality?: string;
+  measurementTool?: string;
+  defaultFrequency?: string;
+  coreGoals?: string[];
+  coreInterventions?: string[];
+  dischargeCriteria?: string;
+}): Dsm5CodeEntry {
+  const normalized = normalizeDsm5Code(input.code);
+  if (!normalized || !input.dsm5Label?.trim()) {
+    throw new Error('DSM-5 code and disorder description are required.');
+  }
+  const modality = (input.modality || 'Evidence-Based Cognitive Behavioral Therapy (CBT)').trim();
+  const measurementTool = (input.measurementTool || 'PHQ-9 / GAD-7').trim();
+  const defaultFrequency = (input.defaultFrequency || 'Weekly (45 min)').trim();
+  const coreGoals = Array.isArray(input.coreGoals) && input.coreGoals.length > 0
+    ? input.coreGoals.map((g) => String(g).trim()).filter(Boolean)
+    : [
+        `Reduce symptom severity and functional impairment associated with ${normalized}.`,
+        'Build practical cognitive and behavioral self-regulation strategies.',
+        'Sustain progress through a documented relapse-prevention plan.',
+      ];
+  const coreInterventions = Array.isArray(input.coreInterventions) && input.coreInterventions.length > 0
+    ? input.coreInterventions.map((i) => String(i).trim()).filter(Boolean)
+    : [
+        'Diagnostic assessment, baseline measurement, and collaborative goal setting',
+        'Structured CBT skills training and targeted clinical interventions',
+        'Relapse prevention and transition/discharge review',
+      ];
+  const dischargeCriteria = (
+    input.dischargeCriteria ||
+    `Clinically meaningful improvement on ${measurementTool} and stable self-management.`
+  ).trim();
+
+  const existing = db.prepare('SELECT id FROM dsm5_codes WHERE code = ?').get(normalized) as { id: number } | undefined;
+  if (existing) {
+    db.prepare(`
+      UPDATE dsm5_codes SET
+        dsm5_label = ?, category = ?, modality = ?, measurement_tool = ?,
+        default_frequency = ?, core_goals_json = ?, core_interventions_json = ?,
+        discharge_criteria = ?, is_custom = 1
+      WHERE id = ?
+    `).run(
+      input.dsm5Label.trim(),
+      input.category.trim() || 'Clinical Behavioral Health',
+      modality,
+      measurementTool,
+      defaultFrequency,
+      JSON.stringify(coreGoals),
+      JSON.stringify(coreInterventions),
+      dischargeCriteria,
+      existing.id
+    );
+    const row = db.prepare('SELECT * FROM dsm5_codes WHERE id = ?').get(existing.id);
+    return mapDsm5Row(row);
+  }
+
+  const res = db.prepare(`
+    INSERT INTO dsm5_codes (
+      code, dsm5_label, category, modality, measurement_tool, default_frequency,
+      core_goals_json, core_interventions_json, discharge_criteria, is_custom
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(
+    normalized,
+    input.dsm5Label.trim(),
+    input.category.trim() || 'Clinical Behavioral Health',
+    modality,
+    measurementTool,
+    defaultFrequency,
+    JSON.stringify(coreGoals),
+    JSON.stringify(coreInterventions),
+    dischargeCriteria
+  );
+  const row = db.prepare('SELECT * FROM dsm5_codes WHERE id = ?').get(Number(res.lastInsertRowid));
+  return mapDsm5Row(row);
 }
 
 export function getDashboardSummary(): DashboardSummary {
@@ -1114,6 +1353,7 @@ export function saveClaim(input: {
   id?: number;
   patientId: number;
   authorizationId?: number | null;
+  authorizedAppointments?: number;
   rateTrack: 'therapy_65' | 'med_mgmt_60';
   renderingProvider?: string;
   practiceName?: string;
@@ -1127,6 +1367,7 @@ export function saveClaim(input: {
   secondaryIcd10?: string;
   additionalIcd101?: string;
   additionalIcd102?: string;
+  treatmentPlans?: ClaimTreatmentPlan[];
   treatmentProgress?: string;
   providerSignature?: string;
   certificationDate?: string;
@@ -1141,6 +1382,46 @@ export function saveClaim(input: {
   const totalBilled = Math.round(lines.reduce((s, li) => s + Number(li.chargeAmount || 0) * Number(li.units || 1), 0) * 100) / 100;
   const estimatedPayout = Math.round(lines.reduce((s, li) => s + Number(li.payoutAmount || 0) * Number(li.units || 1), 0) * 100) / 100;
 
+  // Resolve authorized visits count from explicit input or linked TriWest authorization
+  let resolvedVisits = Math.max(0, Math.round(Number(input.authorizedAppointments || 0)));
+  if (resolvedVisits === 0) {
+    const authRow = input.authorizationId
+      ? (db.prepare('SELECT visits_authorized FROM authorizations WHERE id = ?').get(input.authorizationId) as { visits_authorized: number } | undefined)
+      : (db.prepare('SELECT visits_authorized FROM authorizations WHERE patient_id = ? ORDER BY id DESC LIMIT 1').get(input.patientId) as { visits_authorized: number } | undefined);
+    resolvedVisits = Math.max(1, Number(authRow?.visits_authorized || 12));
+  }
+
+  // Ensure every DSM-5 code attached to the claim has a persisted basic treatment plan scaled to authorized visits
+  const catalog = listDsm5Codes();
+  const rawDxSlots: Array<{ slot: 'A' | 'B' | 'C' | 'D'; code: string }> = [
+    { slot: 'A', code: normalizeDsm5Code(input.primaryIcd10 || '') },
+    { slot: 'B', code: normalizeDsm5Code(input.secondaryIcd10 || '') },
+    { slot: 'C', code: normalizeDsm5Code(input.additionalIcd101 || '') },
+    { slot: 'D', code: normalizeDsm5Code(input.additionalIcd102 || '') },
+  ];
+  const dxSlots = rawDxSlots.filter((s) => Boolean(s.code));
+
+  const providedPlans = Array.isArray(input.treatmentPlans) ? input.treatmentPlans : [];
+  const finalTreatmentPlans: ClaimTreatmentPlan[] = dxSlots.map(({ slot, code }) => {
+    const matched = providedPlans.find(
+      (p) => p && (p.slot === slot || normalizeDsm5Code(p.dsm5Code) === code) && normalizeDsm5Code(p.dsm5Code) === code
+    );
+    if (matched) {
+      return {
+        ...matched,
+        slot,
+        dsm5Code: code,
+        authorizedAppointments: matched.authorizedAppointments || resolvedVisits,
+      };
+    }
+    return generateBasicTreatmentPlan({
+      slot,
+      code,
+      authorizedAppointments: resolvedVisits,
+      catalog,
+    });
+  });
+
   const savedId = runTransaction(() => {
     let claimId = input.id;
     if (claimId) {
@@ -1148,6 +1429,7 @@ export function saveClaim(input: {
         UPDATE claims SET
           patient_id = ?,
           authorization_id = ?,
+          authorized_appointments = ?,
           rate_track = ?,
           rendering_provider = ?,
           practice_name = ?,
@@ -1161,6 +1443,7 @@ export function saveClaim(input: {
           secondary_icd10 = ?,
           additional_icd10_1 = ?,
           additional_icd10_2 = ?,
+          treatment_plans_json = ?,
           treatment_progress = ?,
           provider_signature = ?,
           certification_date = ?,
@@ -1175,6 +1458,7 @@ export function saveClaim(input: {
       `).run(
         input.patientId,
         input.authorizationId ?? null,
+        resolvedVisits,
         input.rateTrack,
         input.renderingProvider || settings.renderingProviderName,
         input.practiceName || settings.practiceName,
@@ -1188,6 +1472,7 @@ export function saveClaim(input: {
         input.secondaryIcd10 || '',
         input.additionalIcd101 || '',
         input.additionalIcd102 || '',
+        JSON.stringify(finalTreatmentPlans),
         input.treatmentProgress || '',
         input.providerSignature || settings.renderingProviderName,
         input.certificationDate || '',
@@ -1205,16 +1490,17 @@ export function saveClaim(input: {
       const claimNumber = `SB-2026-${String(countRow.c + 1).padStart(4, '0')}`;
       const res = db.prepare(`
         INSERT INTO claims (
-          claim_number, patient_id, authorization_id, rate_track,
+          claim_number, patient_id, authorization_id, authorized_appointments, rate_track,
           rendering_provider, practice_name, npi, tin, provider_address, provider_phone,
           group_number, auth_number, primary_icd10, secondary_icd10, additional_icd10_1, additional_icd10_2,
-          treatment_progress, provider_signature, certification_date, notes,
+          treatment_plans_json, treatment_progress, provider_signature, certification_date, notes,
           total_billed, estimated_payout, status, portal_sync_status, portal_claim_ref
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         claimNumber,
         input.patientId,
         input.authorizationId ?? null,
+        resolvedVisits,
         input.rateTrack,
         input.renderingProvider || settings.renderingProviderName,
         input.practiceName || settings.practiceName,
@@ -1228,6 +1514,7 @@ export function saveClaim(input: {
         input.secondaryIcd10 || '',
         input.additionalIcd101 || '',
         input.additionalIcd102 || '',
+        JSON.stringify(finalTreatmentPlans),
         input.treatmentProgress || '',
         input.providerSignature || settings.renderingProviderName,
         input.certificationDate || '',
@@ -1426,6 +1713,7 @@ export function exportFullDatabaseSnapshot() {
     exportedAt: new Date().toISOString(),
     providerSettings: getProviderSettings(),
     rateSheet: getRateSheet(),
+    dsm5Codes: listDsm5Codes(),
     patients: listPatients(),
     authorizations: listAuthorizations(),
     appointments: listAppointments(),

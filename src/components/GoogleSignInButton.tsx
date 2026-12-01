@@ -89,11 +89,20 @@ export function MicrosoftSignInButton({
   );
 }
 
+export interface MicrosoftDeviceCodeState {
+  pollId: string;
+  userCode: string;
+  verificationUri: string;
+}
+
 interface SignInScreenProps {
   onSignInGoogle: () => void;
   onSignInMicrosoft: () => void;
+  onStartMicrosoftDeviceCode: () => void;
+  onCancelMicrosoftDeviceCode: () => void;
+  deviceCodeInfo: MicrosoftDeviceCodeState | null;
   isSigningIn: boolean;
-  signingInProvider: 'google' | 'microsoft' | null;
+  signingInProvider: 'google' | 'microsoft' | 'microsoft_code' | null;
   microsoftConfigured: boolean;
   microsoftCallbackUrl?: string;
   error: string | null;
@@ -102,12 +111,27 @@ interface SignInScreenProps {
 export function ClinicianSignInScreen({
   onSignInGoogle,
   onSignInMicrosoft,
+  onStartMicrosoftDeviceCode,
+  onCancelMicrosoftDeviceCode,
+  deviceCodeInfo,
   isSigningIn,
   signingInProvider,
   microsoftConfigured,
   microsoftCallbackUrl,
   error,
 }: SignInScreenProps) {
+  const [copiedCode, setCopiedCode] = React.useState(false);
+
+  const handleCopyAndOpenDeviceLogin = () => {
+    if (!deviceCodeInfo) return;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(deviceCodeInfo.userCode).catch(() => {});
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 3000);
+    }
+    window.open(deviceCodeInfo.verificationUri, '_blank', 'noopener,noreferrer');
+  };
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] flex flex-col justify-between">
       <header className="h-16 px-8 border-b border-slate-200 bg-white flex items-center justify-between gap-8">
@@ -181,7 +205,7 @@ export function ClinicianSignInScreen({
               <h2 className="font-display text-lg font-semibold">Clinician Sign-In</h2>
             </div>
             <p className="text-sm text-slate-600 leading-relaxed mb-6">
-              Sign in with your Google or Microsoft (Outlook) account to access SkyBill&apos;s SQLite clinical billing database and sync ScheduleVet appointment emails.
+              Sign in with your Google or Microsoft (Outlook) account to access SkyBill&apos;s clinical billing dashboard, superbill builder, and AI billing assistant.
             </p>
 
             {error && (
@@ -190,26 +214,85 @@ export function ClinicianSignInScreen({
               </div>
             )}
 
-            <div className="space-y-3">
-              <GoogleSignInButton
-                onClick={onSignInGoogle}
-                disabled={isSigningIn}
-                label={
-                  isSigningIn && signingInProvider === 'google'
-                    ? 'Signing in with Google...'
-                    : 'Sign in with Google'
-                }
-              />
-              <MicrosoftSignInButton
-                onClick={onSignInMicrosoft}
-                disabled={isSigningIn}
-                label={
-                  isSigningIn && signingInProvider === 'microsoft'
-                    ? 'Signing in with Microsoft...'
-                    : 'Sign in with Microsoft'
-                }
-              />
-            </div>
+            {deviceCodeInfo ? (
+              <div className="p-4 rounded-md border border-slate-300 bg-white space-y-3">
+                <div className="text-xs font-semibold text-slate-900">
+                  Microsoft Sign-In Code (No Redirect)
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Enter this code at{' '}
+                  <span className="font-mono text-slate-800">{deviceCodeInfo.verificationUri}</span>{' '}
+                  to sign in without hitting the preview redirect proxy:
+                </p>
+                <div className="py-2.5 px-3 bg-slate-50 border border-slate-200 rounded text-center font-mono text-lg font-bold tracking-widest text-slate-900 select-all">
+                  {deviceCodeInfo.userCode}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyAndOpenDeviceLogin}
+                  className="w-full py-2 px-3 text-xs font-medium text-white bg-[#0369A1] rounded hover:bg-[#075985] transition-colors"
+                >
+                  {copiedCode
+                    ? 'Code Copied — Complete Sign-In in Microsoft Tab'
+                    : 'Copy Code & Open Microsoft Sign-In'}
+                </button>
+                <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
+                  <span>Waiting for Microsoft approval...</span>
+                  <button
+                    type="button"
+                    onClick={onCancelMicrosoftDeviceCode}
+                    className="text-slate-700 font-medium hover:underline"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 border-t border-slate-100 pt-2 leading-relaxed">
+                  Seeing Microsoft Error <span className="font-mono text-slate-700">530035</span>? Your Entra tenant&apos;s Security Defaults block device-code login—use{' '}
+                  <a
+                    href="https://ais-pre-euoxu6iqat7tkym2i2h6hz-514946430641.us-east1.run.app"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#0369A1] font-medium hover:underline"
+                  >
+                    the Shared App URL
+                  </a>{' '}
+                  with standard <strong>Sign in with Microsoft</strong> instead.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <GoogleSignInButton
+                  onClick={onSignInGoogle}
+                  disabled={isSigningIn}
+                  label={
+                    isSigningIn && signingInProvider === 'google'
+                      ? 'Signing in with Google...'
+                      : 'Sign in with Google'
+                  }
+                />
+                <MicrosoftSignInButton
+                  onClick={onSignInMicrosoft}
+                  disabled={isSigningIn}
+                  label={
+                    isSigningIn && signingInProvider === 'microsoft'
+                      ? 'Signing in with Microsoft...'
+                      : 'Sign in with Microsoft'
+                  }
+                />
+                {microsoftConfigured && (
+                  <button
+                    type="button"
+                    disabled={isSigningIn}
+                    onClick={onStartMicrosoftDeviceCode}
+                    className="w-full py-2 px-3 text-xs font-medium text-[#0369A1] bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors disabled:opacity-50"
+                  >
+                    {isSigningIn && signingInProvider === 'microsoft_code'
+                      ? 'Generating Microsoft sign-in code...'
+                      : 'Sign in with Microsoft Code (Preview / No 403 Redirect)'}
+                  </button>
+                )}
+              </div>
+            )}
 
             {!microsoftConfigured && (
               <div className="mt-4 p-3 rounded border border-slate-200 bg-white text-xs text-slate-600 space-y-1">
