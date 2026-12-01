@@ -17,6 +17,7 @@ import {
   createAppointment,
   deleteAppointment,
   deleteClaim,
+  deleteGoogleVoiceAccount,
   deletePatient,
   exportFullDatabaseSnapshot,
   getClaimById,
@@ -31,15 +32,19 @@ import {
   listCommunications,
   listDsm5Codes,
   listEmailSyncLogs,
+  listGoogleVoiceAccounts,
   listPatients,
   recordCommunication,
   recordEmailSyncLog,
   saveClaim,
+  setDefaultGoogleVoiceAccount,
   updateAppointment,
   updateClaimPortalSync,
+  updateClaimShareFileUpload,
   updateProviderSettings,
   upsertAuthorization,
   upsertDsm5Code,
+  upsertGoogleVoiceAccount,
   upsertPatient,
 } from './src/server/db.ts';
 import { generateBasicTreatmentPlan } from './src/shared/dsm5Catalog.ts';
@@ -48,7 +53,14 @@ import {
   parseScheduleVetTextDeterministic,
   parseTriWestReferralPdf,
   sendBillingChatMessage,
+  verifyGeminiApiKey,
 } from './src/server/gemini.ts';
+import {
+  getShareFileConfigStatus,
+  sanitizeRemoteFolder,
+  testShareFileConnection,
+  uploadPdfToShareFile,
+} from './src/server/sharefileFtp.ts';
 import { generateFilledSuperbillPdf } from './src/server/superbillPdf.ts';
 import type { GmailAttachmentMeta, GmailScheduleVetMessage } from './src/types/skybill.ts';
 
@@ -72,7 +84,14 @@ const SAMPLE_FILES: Record<string, string> = {
 // In-memory Microsoft/Outlook OAuth state & access token store
 const outlookStates = new Map<
   string,
-  { mode: 'signin' | 'connect'; uid?: string; redirectUri: string; scope: string; expiresAt: number }
+  {
+    mode: 'signin' | 'connect';
+    uid?: string;
+    redirectUri: string;
+    scope: string;
+    tenant: string;
+    expiresAt: number;
+  }
 >();
 const outlookTokens = new Map<
   string,
@@ -256,6 +275,228 @@ async function createApp() {
       ),
       outlookConfigured: msConfig.configured,
       outlookCallbackUrl: `${getAppBaseUrl()}/auth/outlook/callback`,
+    });
+  });
+
+  // Live verification of configured server secrets (authenticated; never exposes secret values)
+  app.post('/api/diagnostics/verify-secrets', requireAuth, async (_req: AuthRequest, res) => {
+    const settings = getProviderSettings();
+    const checkedAt = new Date().toISOString();
+
+    const checkGemini = async () => {
+      const result = await verifyGeminiApiKey();
+      return {
+        id: 'gemini',
+        name: 'Gemini AI Extraction & Assistant',
+        envVars: ['GEMINI_API_KEY'],
+        configured: result.configured,
+        status: result.ok ? ('pass' as const) : result.configured ? ('fail' as const) : ('missing' as const),
+        detail: result.detail,
+      };
+    };
+
+    const checkMicrosoft = async () => {
+      const ms = getMicrosoftOAuthConfig();
+      const hasClientId = Boolean(ms.clientId);
+      const hasSecret = Boolean(ms.clientSecret);
+      const hasTenantEnv = Boolean((process.env.MICROSOFT_TENANT_ID || '').trim());
+
+      if (!hasClientId || !hasSecret) {
+        return {
+          id: 'microsoft',
+          name: 'Microsoft / Outlook OAuth',
+          envVars: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET', 'MICROSOFT_TENANT_ID'],
+          configured: false,
+          status: 'missing' as const,
+          detail: !hasClientId && !hasSecret
+            ? 'MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET are not set in Settings > Secrets.'
+            : !hasClientId
+              ? 'MICROSOFT_CLIENT_ID is missing in Settings > Secrets.'
+              : 'MICROSOFT_CLIENT_SECRET is missing in Settings > Secrets.',
+        };
+      }
+
+      const tenantLabel = hasTenantEnv ? ms.tenant : 'common (default)';
+      let secretStatus: 'valid' | 'invalid' | 'unknown' = 'unknown';
+      let secretNote = '';
+      let personalOutlookEnabled = false;
+      let personalNote = '';
+
+      // 1. Validate client_id + client_secret against Microsoft token endpoint
+      try {
+        const tokenTenant = ms.tenant === 'common' || ms.tenant === 'consumers' ? 'organizations' : ms.tenant;
+        const tokenRes = await fetch(
+          `https://login.microsoftonline.com/${encodeURIComponent(tokenTenant)}/oauth2/v2.0/token`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: ms.clientId,
+              client_secret: ms.clientSecret,
+              scope: 'https://graph.microsoft.com/.default',
+              grant_type: 'client_credentials',
+            }),
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+          access_token?: string;
+          error?: string;
+          error_description?: string;
+        };
+        const desc = String(tokenJson.error_description || '');
+        if (tokenRes.ok && tokenJson.access_token) {
+          secretStatus = 'valid';
+          secretNote = 'Client ID & Client Secret verified live by Microsoft.';
+        } else if (desc.includes('AADSTS7000215')) {
+          secretStatus = 'invalid';
+          secretNote =
+            'MICROSOFT_CLIENT_SECRET rejected by Microsoft (AADSTS7000215). Ensure you pasted the Secret Value (not the Secret ID).';
+        } else if (desc.includes('AADSTS7000222')) {
+          secretStatus = 'invalid';
+          secretNote = 'MICROSOFT_CLIENT_SECRET has expired in Azure Portal (AADSTS7000222). Create a new secret value.';
+        } else if (desc.includes('AADSTS700016')) {
+          secretStatus = 'invalid';
+          secretNote = 'MICROSOFT_CLIENT_ID was not found in the configured tenant (AADSTS700016).';
+        } else {
+          // Any non-credential error (e.g., missing app-only permission or consumer-only tenant) means secret was not rejected as invalid
+          secretStatus = 'valid';
+          secretNote = `Client ID & Secret accepted by Microsoft (${tokenJson.error || `HTTP ${tokenRes.status}`}).`;
+        }
+      } catch (err: any) {
+        secretNote = `Could not reach login.microsoftonline.com (${err?.message || 'network error'}).`;
+      }
+
+      // 2. Check whether Personal @outlook.com (/consumers) signInAudience is enabled
+      try {
+        const dcRes = await fetch('https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: ms.clientId,
+            scope: 'openid profile email',
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        const dcJson = (await dcRes.json().catch(() => ({}))) as {
+          device_code?: string;
+          error_description?: string;
+        };
+        if (dcRes.ok && dcJson.device_code) {
+          personalOutlookEnabled = true;
+          personalNote = 'Personal @outlook.com (/consumers) sign-in is enabled.';
+        } else if (String(dcJson.error_description || '').includes('AADSTS50194')) {
+          personalNote =
+            'Azure App is still single-tenant (AADSTS50194). Set Manifest "signInAudience" to "AzureADandPersonalMicrosoftAccount" to enable @outlook.com without Entra Error 530035.';
+        } else if (dcJson.error_description) {
+          personalNote = dcJson.error_description.split('\r\n')[0].split('\n')[0].slice(0, 180);
+        }
+      } catch {
+        // non-blocking
+      }
+
+      const status =
+        secretStatus === 'invalid'
+          ? ('fail' as const)
+          : secretStatus === 'valid' && personalOutlookEnabled
+            ? ('pass' as const)
+            : ('warn' as const);
+
+      return {
+        id: 'microsoft',
+        name: 'Microsoft / Outlook OAuth',
+        envVars: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET', 'MICROSOFT_TENANT_ID'],
+        configured: true,
+        status,
+        detail: `${secretNote} Tenant: ${tenantLabel}. ${personalNote}`.trim(),
+      };
+    };
+
+    const checkShareFile = async () => {
+      const sfCfg = getShareFileConfigStatus({
+        savedUsername: settings.sharefileUsername,
+        savedFolder: settings.sharefileFolder,
+      });
+      if (!sfCfg.passwordConfiguredInSecrets) {
+        return {
+          id: 'sharefile',
+          name: 'ShareFile Implicit FTPS (Port 990)',
+          envVars: ['SHAREFILE_FTP_PASSWORD', 'SHAREFILE_FTP_USERNAME', 'SHAREFILE_FTP_HOST'],
+          configured: false,
+          status: 'missing' as const,
+          detail: `SHAREFILE_FTP_PASSWORD is not set in Settings > Secrets. Host: ${sfCfg.host}:990, Username: ${sfCfg.defaultUsername}.`,
+        };
+      }
+      try {
+        const result = await testShareFileConnection({
+          username: sfCfg.defaultUsername,
+          folder: sfCfg.defaultFolder,
+        });
+        return {
+          id: 'sharefile',
+          name: 'ShareFile Implicit FTPS (Port 990)',
+          envVars: ['SHAREFILE_FTP_PASSWORD', 'SHAREFILE_FTP_USERNAME', 'SHAREFILE_FTP_HOST'],
+          configured: true,
+          status: 'pass' as const,
+          detail: `Live Implicit SSL/TLS login succeeded on ${result.host}:${result.port} as ${result.usernameUsed} (${result.items.length} items in ${result.currentFolder}).`,
+        };
+      } catch (err: any) {
+        const msg = String(err?.message || 'ShareFile FTPS connection failed.').slice(0, 220);
+        return {
+          id: 'sharefile',
+          name: 'ShareFile Implicit FTPS (Port 990)',
+          envVars: ['SHAREFILE_FTP_PASSWORD', 'SHAREFILE_FTP_USERNAME', 'SHAREFILE_FTP_HOST'],
+          configured: true,
+          status: 'fail' as const,
+          detail: `SHAREFILE_FTP_PASSWORD is set, but FTPS login failed: ${msg}`,
+        };
+      }
+    };
+
+    const checkPortal = async () => {
+      const hasUser = Boolean((process.env.SKYTHERAPIST_PORTAL_USERNAME || '').trim());
+      const hasPass = Boolean((process.env.SKYTHERAPIST_PORTAL_PASSWORD || '').trim());
+      let reachableNote = '';
+      let reachable = false;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        const resp = await fetch('https://portal.skytherapist.io', {
+          method: 'HEAD',
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        reachable = resp.status >= 200 && resp.status < 500;
+        reachableNote = `portal.skytherapist.io reachable (HTTP ${resp.status}).`;
+      } catch (err: any) {
+        reachableNote = `portal.skytherapist.io check failed (${err?.message || 'timeout'}).`;
+      }
+
+      const configured = hasUser && hasPass;
+      return {
+        id: 'portal',
+        name: 'SkyTherapist Portal (Optional Secrets)',
+        envVars: ['SKYTHERAPIST_PORTAL_USERNAME', 'SKYTHERAPIST_PORTAL_PASSWORD'],
+        configured,
+        status: configured && reachable ? ('pass' as const) : reachable ? ('warn' as const) : ('fail' as const),
+        detail: configured
+          ? `Both portal secrets are set in Settings > Secrets. ${reachableNote}`
+          : `Optional portal secrets not set (manual browser sign-in is active). ${reachableNote}`,
+      };
+    };
+
+    const checks = await Promise.all([
+      checkGemini(),
+      checkMicrosoft(),
+      checkShareFile(),
+      checkPortal(),
+    ]);
+
+    res.json({
+      checkedAt,
+      appUrlConfigured: Boolean((process.env.APP_URL || '').trim()),
+      checks,
     });
   });
 
@@ -638,6 +879,197 @@ async function createApp() {
     res.json(updated);
   });
 
+  // ShareFile Implicit FTPS (Port 990) — Strict pgmbilling.sharefileftp.com allowlist, zero hardcoded passwords
+  app.get('/api/sharefile/status', requireAuth, (_req, res) => {
+    const settings = getProviderSettings();
+    res.json(
+      getShareFileConfigStatus({
+        savedUsername: settings.sharefileUsername,
+        savedFolder: settings.sharefileFolder,
+      })
+    );
+  });
+
+  app.post('/api/sharefile/test', requireAuth, async (req, res) => {
+    try {
+      const settings = getProviderSettings();
+      const body = req.body || {};
+      const username =
+        typeof body.username === 'string' && body.username.trim()
+          ? body.username.trim()
+          : settings.sharefileUsername;
+      const password = typeof body.password === 'string' ? body.password : undefined;
+      const folder = sanitizeRemoteFolder(
+        typeof body.folder === 'string' && body.folder.trim()
+          ? body.folder
+          : settings.sharefileFolder || '/'
+      );
+
+      const result = await testShareFileConnection({ username, password, folder });
+
+      if (body.savePreferences) {
+        updateProviderSettings({
+          sharefileUsername: result.usernameUsed,
+          sharefileFolder: folder,
+        });
+      }
+
+      const updatedSettings = getProviderSettings();
+      res.json({
+        ...result,
+        config: getShareFileConfigStatus({
+          savedUsername: updatedSettings.sharefileUsername,
+          savedFolder: updatedSettings.sharefileFolder,
+        }),
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        connected: false,
+        error: err?.message || 'Could not connect to ShareFile FTPS (Port 990).',
+      });
+    }
+  });
+
+  app.post('/api/sharefile/claims/:id/upload', requireAuth, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid claim ID.' });
+      return;
+    }
+    const claim = getClaimById(id);
+    if (!claim) {
+      res.status(404).json({ error: 'Claim not found.' });
+      return;
+    }
+
+    const settings = getProviderSettings();
+    const body = req.body || {};
+    const username =
+      typeof body.username === 'string' && body.username.trim()
+        ? body.username.trim()
+        : settings.sharefileUsername;
+    const password = typeof body.password === 'string' ? body.password : undefined;
+
+    try {
+      const remoteFolder = sanitizeRemoteFolder(
+        typeof body.folder === 'string' && body.folder.trim()
+          ? body.folder
+          : settings.sharefileFolder || '/'
+      );
+      const pdfBytes = await generateFilledSuperbillPdf(claim, true);
+      const filename = `${claim.claimNumber}-${(claim.patientName || 'Superbill').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+      const uploadResult = await uploadPdfToShareFile({
+        pdfBytes,
+        filename,
+        remoteFolder,
+        username,
+        password,
+      });
+
+      const updated = updateClaimShareFileUpload(id, 'uploaded', uploadResult.remotePath, true);
+      res.json({ claim: updated, upload: uploadResult });
+    } catch (err: any) {
+      updateClaimShareFileUpload(id, 'failed', claim.sharefileRemotePath || '', false);
+      res.status(400).json({
+        error: err?.message || 'Failed to upload claim PDF to ShareFile FTPS.',
+      });
+    }
+  });
+
+  app.post('/api/sharefile/claims/upload-completed', requireAuth, async (req, res) => {
+    const settings = getProviderSettings();
+    const body = req.body || {};
+    const username =
+      typeof body.username === 'string' && body.username.trim()
+        ? body.username.trim()
+        : settings.sharefileUsername;
+    const password = typeof body.password === 'string' ? body.password : undefined;
+
+    let remoteFolder = '/';
+    try {
+      remoteFolder = sanitizeRemoteFolder(
+        typeof body.folder === 'string' && body.folder.trim()
+          ? body.folder
+          : settings.sharefileFolder || '/'
+      );
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Invalid ShareFile folder path.' });
+      return;
+    }
+
+    const allClaims = listClaims();
+    const requestedIds = Array.isArray(body.claimIds)
+      ? body.claimIds
+          .map((n: unknown) => Number(n))
+          .filter((n: number) => Number.isInteger(n) && n > 0)
+          .slice(0, 50)
+      : null;
+
+    const targetClaims = requestedIds
+      ? allClaims.filter((c) => requestedIds.includes(c.id))
+      : allClaims.filter(
+          (c) =>
+            (c.status === 'ready' || c.status === 'submitted' || c.status === 'paid') &&
+            c.sharefileUploadStatus !== 'uploaded'
+        );
+
+    if (targetClaims.length === 0) {
+      res.json({
+        uploadedCount: 0,
+        failedCount: 0,
+        results: [],
+        message: 'No pending completed claims to upload.',
+      });
+      return;
+    }
+
+    const results: Array<{
+      claimId: number;
+      claimNumber: string;
+      patientName: string;
+      ok: boolean;
+      remotePath?: string;
+      error?: string;
+    }> = [];
+    let uploadedCount = 0;
+    let failedCount = 0;
+
+    for (const claim of targetClaims) {
+      try {
+        const pdfBytes = await generateFilledSuperbillPdf(claim, true);
+        const filename = `${claim.claimNumber}-${(claim.patientName || 'Superbill').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+        const uploadResult = await uploadPdfToShareFile({
+          pdfBytes,
+          filename,
+          remoteFolder,
+          username,
+          password,
+        });
+        updateClaimShareFileUpload(claim.id, 'uploaded', uploadResult.remotePath, true);
+        uploadedCount += 1;
+        results.push({
+          claimId: claim.id,
+          claimNumber: claim.claimNumber,
+          patientName: claim.patientName || '',
+          ok: true,
+          remotePath: uploadResult.remotePath,
+        });
+      } catch (err: any) {
+        updateClaimShareFileUpload(claim.id, 'failed', claim.sharefileRemotePath || '', false);
+        failedCount += 1;
+        results.push({
+          claimId: claim.id,
+          claimNumber: claim.claimNumber,
+          patientName: claim.patientName || '',
+          ok: false,
+          error: err?.message || 'Upload failed.',
+        });
+      }
+    }
+
+    res.json({ uploadedCount, failedCount, remoteFolder, results });
+  });
+
   // ScheduleVet Email Logs & Manual/PDF Email Importer
   app.get('/api/emails/logs', requireAuth, (_req, res) => {
     res.json(listEmailSyncLogs());
@@ -977,7 +1409,7 @@ async function createApp() {
 
   // Public Microsoft Sign-In URL generator (opens Microsoft authorize URL directly in popup)
   app.get('/api/auth/microsoft/url', (req, res) => {
-    const { clientId, tenant, configured } = getMicrosoftOAuthConfig();
+    const { clientId, tenant: configuredTenant, configured } = getMicrosoftOAuthConfig();
     const redirectUri = `${resolveCallbackBaseUrl(req)}/auth/outlook/callback`;
     if (!configured) {
       res.status(400).json({
@@ -988,12 +1420,16 @@ async function createApp() {
       return;
     }
 
+    const usePersonalConsumers = req.query.accountType === 'personal';
+    const effectiveTenant = usePersonalConsumers ? 'consumers' : configuredTenant;
+
     const scope = 'openid profile email';
     const state = crypto.randomBytes(24).toString('hex');
     outlookStates.set(state, {
       mode: 'signin',
       redirectUri,
       scope,
+      tenant: effectiveTenant,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
@@ -1008,13 +1444,13 @@ async function createApp() {
     });
 
     res.json({
-      url: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`,
+      url: `https://login.microsoftonline.com/${encodeURIComponent(effectiveTenant)}/oauth2/v2.0/authorize?${params.toString()}`,
     });
   });
 
   // Microsoft OAuth 2.0 Device Code Flow (works inside AI Studio preview iframe with zero redirect back to ais-dev)
-  app.post('/api/auth/microsoft/device-code', async (_req, res) => {
-    const { clientId, tenant, configured } = getMicrosoftOAuthConfig();
+  app.post('/api/auth/microsoft/device-code', async (req, res) => {
+    const { clientId, tenant: configuredTenant, configured } = getMicrosoftOAuthConfig();
     if (!configured) {
       res.status(400).json({
         error:
@@ -1023,9 +1459,12 @@ async function createApp() {
       return;
     }
 
+    const usePersonalConsumers = req.body?.accountType === 'personal';
+    const effectiveTenant = usePersonalConsumers ? 'consumers' : configuredTenant;
+
     try {
       const dcRes = await fetch(
-        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/devicecode`,
+        `https://login.microsoftonline.com/${encodeURIComponent(effectiveTenant)}/oauth2/v2.0/devicecode`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1041,7 +1480,14 @@ async function createApp() {
         if (rawDesc.includes('AADSTS7000218')) {
           res.status(400).json({
             error:
-              'Enable "Allow public client flows" in Azure Portal → App Registrations → Authentication → Advanced settings → Save, then retry Device Code sign-in.',
+              'Enable "Allow public client flows" in Azure Portal → App Registrations → Authentication → Advanced settings → Save, then retry.',
+          });
+          return;
+        }
+        if (rawDesc.includes('AADSTS50194') || rawDesc.includes('AADSTS700016')) {
+          res.status(400).json({
+            error:
+              'Your Azure App Registration is currently single-tenant. In Azure Portal → App Registrations → Sky Bill Email Read → Manifest, set "signInAudience" to "AzureADandPersonalMicrosoftAccount" and click Save so @outlook.com can sign in without Entra Error 530035.',
           });
           return;
         }
@@ -1055,7 +1501,7 @@ async function createApp() {
       const expiresIn = Number(data.expires_in || 900);
       microsoftDeviceFlows.set(pollId, {
         deviceCode: String(data.device_code),
-        tenant,
+        tenant: effectiveTenant,
         clientId,
         expiresAt: Date.now() + expiresIn * 1000,
       });
@@ -1287,6 +1733,7 @@ async function createApp() {
       uid: req.user!.uid,
       redirectUri,
       scope,
+      tenant,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
 
@@ -1345,9 +1792,10 @@ async function createApp() {
     outlookStates.delete(state);
 
     try {
-      const { clientId, clientSecret, tenant } = getMicrosoftOAuthConfig();
+      const { clientId, clientSecret, tenant: defaultTenant } = getMicrosoftOAuthConfig();
+      const effectiveTenant = stateEntry.tenant || defaultTenant;
       const tokenRes = await fetch(
-        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+        `https://login.microsoftonline.com/${encodeURIComponent(effectiveTenant)}/oauth2/v2.0/token`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1667,10 +2115,68 @@ async function createApp() {
       appointmentId: body.appointmentId ? Number(body.appointmentId) : null,
       channel: body.channel === 'voice_call' ? 'voice_call' : 'sms',
       phoneNumber: String(body.phoneNumber),
+      voiceAccountEmail: typeof body.voiceAccountEmail === 'string' ? body.voiceAccountEmail.trim() : '',
+      voiceAccountNumber: typeof body.voiceAccountNumber === 'string' ? body.voiceAccountNumber.trim() : '',
       messageBody: String(body.messageBody || ''),
       status: body.status || 'launched_gv',
     });
     res.status(201).json(log);
+  });
+
+  // Connected Google Voice Accounts (per signed-in SkyBill clinician account)
+  app.get('/api/google-voice/accounts', requireAuth, (req: AuthRequest, res) => {
+    res.json(listGoogleVoiceAccounts(req.user!.uid));
+  });
+
+  app.post('/api/google-voice/accounts', requireAuth, (req: AuthRequest, res) => {
+    try {
+      const body = req.body || {};
+      const accountEmail = typeof body.accountEmail === 'string' ? body.accountEmail.trim() : '';
+      if (!accountEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(accountEmail)) {
+        res.status(400).json({ error: 'Enter a valid Google Voice account email address.' });
+        return;
+      }
+      const saved = upsertGoogleVoiceAccount({
+        ownerUid: req.user!.uid,
+        accountEmail,
+        accountLabel: typeof body.accountLabel === 'string' ? body.accountLabel : undefined,
+        phoneNumber: typeof body.phoneNumber === 'string' ? body.phoneNumber : undefined,
+        googleUid: typeof body.googleUid === 'string' ? body.googleUid : undefined,
+        verifiedViaGoogle: Boolean(body.verifiedViaGoogle),
+        setDefault: Boolean(body.setDefault),
+      });
+      res.status(201).json(saved);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Failed to connect Google Voice account.' });
+    }
+  });
+
+  app.patch('/api/google-voice/accounts/:id/default', requireAuth, (req: AuthRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Google Voice account ID.' });
+      return;
+    }
+    const updated = setDefaultGoogleVoiceAccount(id, req.user!.uid);
+    if (!updated) {
+      res.status(404).json({ error: 'Connected Google Voice account not found.' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.delete('/api/google-voice/accounts/:id', requireAuth, (req: AuthRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Google Voice account ID.' });
+      return;
+    }
+    const deleted = deleteGoogleVoiceAccount(id, req.user!.uid);
+    if (!deleted) {
+      res.status(404).json({ error: 'Connected Google Voice account not found.' });
+      return;
+    }
+    res.json({ deleted: true });
   });
 
   // Multer error handler

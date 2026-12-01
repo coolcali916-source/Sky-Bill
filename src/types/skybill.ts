@@ -13,6 +13,8 @@ export interface ProviderSettings {
   defaultRateTrack: 'therapy_65' | 'med_mgmt_60';
   therapyHourlyRate: number;
   medMgmtPayoutPercent: number;
+  sharefileUsername?: string;
+  sharefileFolder?: string;
   updatedAt: string;
 }
 
@@ -186,6 +188,9 @@ export interface Claim {
   portalSyncStatus: 'not_synced' | 'queued' | 'synced' | 'needs_review';
   portalClaimRef: string;
   portalSyncedAt: string | null;
+  sharefileUploadStatus?: 'not_uploaded' | 'uploaded' | 'failed';
+  sharefileRemotePath?: string;
+  sharefileUploadedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   lineItems: ClaimLineItem[];
@@ -215,6 +220,19 @@ export interface EmailSyncLog {
   syncedAt: string;
 }
 
+export interface GoogleVoiceAccount {
+  id: number;
+  ownerUid: string;
+  accountEmail: string;
+  accountLabel: string;
+  phoneNumber: string;
+  googleUid: string;
+  verifiedViaGoogle: boolean;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface CommunicationLog {
   id: number;
   patientId: number;
@@ -222,6 +240,8 @@ export interface CommunicationLog {
   appointmentId: number | null;
   channel: 'voice_call' | 'sms';
   phoneNumber: string;
+  voiceAccountEmail?: string;
+  voiceAccountNumber?: string;
   messageBody: string;
   status: 'launched_gv' | 'sent' | 'completed';
   createdAt: string;

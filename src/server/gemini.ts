@@ -283,3 +283,48 @@ ${params.workspaceContext}`;
   return { reply, model };
 }
 
+export async function verifyGeminiApiKey(): Promise<{
+  configured: boolean;
+  ok: boolean;
+  model: string;
+  detail: string;
+}> {
+  const model = 'gemini-4-hydrogen';
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      configured: false,
+      ok: false,
+      model,
+      detail: 'GEMINI_API_KEY is not set in Settings > Secrets.',
+    };
+  }
+  try {
+    const ai = getAiClient();
+    const res = await ai.models.generateContent({
+      model,
+      contents: 'Reply with OK.',
+      config: { maxOutputTokens: 8 },
+    });
+    const text = (res.text || '').trim();
+    return {
+      configured: true,
+      ok: Boolean(text),
+      model,
+      detail: text
+        ? `Live Gemini API call succeeded (${model}).`
+        : `Gemini API reachable but returned an empty response (${model}).`,
+    };
+  } catch (err: any) {
+    const rawMsg = String(err?.message || 'Gemini API verification failed.');
+    // Never echo key strings in error details
+    const safeMsg = rawMsg.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]').slice(0, 220);
+    return {
+      configured: true,
+      ok: false,
+      model,
+      detail: safeMsg,
+    };
+  }
+}
+

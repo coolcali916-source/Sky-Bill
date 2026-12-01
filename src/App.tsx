@@ -7,6 +7,7 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  PhoneCall,
   SlidersHorizontal,
   Users,
   X,
@@ -20,7 +21,10 @@ import {
 import { OverviewView } from './components/OverviewView.tsx';
 import { PatientsReferralsView } from './components/PatientsReferralsView.tsx';
 import { PdfPreviewModal } from './components/PdfPreviewModal.tsx';
-import { RatesPortalSettingsView } from './components/RatesPortalSettingsView.tsx';
+import {
+  RatesPortalSettingsView,
+  type PortalSettingsSubTab,
+} from './components/RatesPortalSettingsView.tsx';
 import { ScheduleVetInboxView } from './components/ScheduleVetInboxView.tsx';
 import { SuperbillBuilderView } from './components/SuperbillBuilderView.tsx';
 import { VoiceSmsModal } from './components/VoiceSmsModal.tsx';
@@ -40,6 +44,7 @@ import type {
   DashboardSummary,
   Dsm5CodeEntry,
   EmailSyncLog,
+  GoogleVoiceAccount,
   Patient,
   ProviderSettings,
   RateSheetEntry,
@@ -54,7 +59,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ 
   { id: 'superbills', label: 'Superbill Builder', icon: FileSpreadsheet },
   { id: 'dsm5', label: 'DSM-5 & Plans', icon: BookOpen },
   { id: 'chat', label: 'Billing Assistant', icon: MessageSquare },
-  { id: 'portal', label: 'Rates & Portal', icon: SlidersHorizontal },
+  { id: 'portal', label: 'Rates, FTP & Voice', icon: SlidersHorizontal },
 ];
 
 export default function App() {
@@ -76,6 +81,7 @@ export default function App() {
   const msDevicePollRef = useRef<number | null>(null);
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [portalSubTab, setPortalSubTab] = useState<PortalSettingsSubTab>('rates');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessageItem[]>([]);
 
@@ -91,6 +97,7 @@ export default function App() {
   const [dsm5Codes, setDsm5Codes] = useState<Dsm5CodeEntry[]>([]);
   const [emailLogs, setEmailLogs] = useState<EmailSyncLog[]>([]);
   const [communications, setCommunications] = useState<CommunicationLog[]>([]);
+  const [googleVoiceAccounts, setGoogleVoiceAccounts] = useState<GoogleVoiceAccount[]>([]);
 
   // Cross-view handoff state
   const [selectedClaimId, setSelectedClaimId] = useState<number | null>(null);
@@ -133,7 +140,7 @@ export default function App() {
   const refreshAllData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dash, pts, auths, appts, clms, rt, dsm5, logs, comms] = await Promise.all([
+      const [dash, pts, auths, appts, clms, rt, dsm5, logs, comms, gvAccounts] = await Promise.all([
         apiJson<{ summary: DashboardSummary; settings: ProviderSettings }>('/api/dashboard'),
         apiJson<Patient[]>('/api/patients'),
         apiJson<Authorization[]>('/api/authorizations'),
@@ -143,6 +150,7 @@ export default function App() {
         apiJson<Dsm5CodeEntry[]>('/api/dsm5'),
         apiJson<EmailSyncLog[]>('/api/emails/logs'),
         apiJson<CommunicationLog[]>('/api/communications'),
+        apiJson<GoogleVoiceAccount[]>('/api/google-voice/accounts'),
       ]);
       setSummary(dash.summary);
       setSettings(dash.settings);
@@ -154,6 +162,7 @@ export default function App() {
       setDsm5Codes(dsm5);
       setEmailLogs(logs);
       setCommunications(comms);
+      setGoogleVoiceAccounts(gvAccounts);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load billing records.', 'error');
     } finally {
@@ -316,13 +325,14 @@ export default function App() {
     };
   }, [stopDevicePolling]);
 
-  const handleMicrosoftSignIn = async () => {
+  const handleMicrosoftSignIn = async (usePersonalOutlook = true) => {
     setIsSigningIn(true);
     setSigningInProvider('microsoft');
     setAuthError(null);
     try {
       const originParam = encodeURIComponent(window.location.origin);
-      const res = await fetch(`/api/auth/microsoft/url?origin=${originParam}`);
+      const accountTypeParam = usePersonalOutlook ? '&accountType=personal' : '';
+      const res = await fetch(`/api/auth/microsoft/url?origin=${originParam}${accountTypeParam}`);
       const data = await res.json();
       if (!res.ok || !data?.url) {
         throw new Error(
@@ -369,13 +379,19 @@ export default function App() {
     setSigningInProvider(null);
   };
 
-  const handleStartMicrosoftDeviceCode = async () => {
+  const handleStartMicrosoftDeviceCode = async (usePersonalOutlook = true) => {
     stopDevicePolling();
     setIsSigningIn(true);
     setSigningInProvider('microsoft_code');
     setAuthError(null);
     try {
-      const res = await fetch('/api/auth/microsoft/device-code', { method: 'POST' });
+      const res = await fetch('/api/auth/microsoft/device-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountType: usePersonalOutlook ? 'personal' : 'tenant',
+        }),
+      });
       const data = await res.json();
       if (!res.ok || !data?.pollId || !data?.userCode) {
         throw new Error(data?.error || 'Failed to generate Microsoft sign-in code.');
@@ -440,7 +456,13 @@ export default function App() {
     await signOutClinician();
     setUser(null);
     setHasGmailToken(false);
+    setGoogleVoiceAccounts([]);
   };
+
+  const openPortalSubTab = useCallback((target: PortalSettingsSubTab) => {
+    setPortalSubTab(target);
+    setActiveTab('portal');
+  }, []);
 
   const handleStartSuperbillFromAppointment = (appt: Appointment) => {
     const auth = authorizations.find((a) => a.id === appt.authorizationId) ||
@@ -474,8 +496,8 @@ export default function App() {
     return (
       <ClinicianSignInScreen
         onSignInGoogle={() => void handleSignIn(false)}
-        onSignInMicrosoft={() => void handleMicrosoftSignIn()}
-        onStartMicrosoftDeviceCode={() => void handleStartMicrosoftDeviceCode()}
+        onSignInMicrosoft={(usePersonal) => void handleMicrosoftSignIn(usePersonal)}
+        onStartMicrosoftDeviceCode={(usePersonal) => void handleStartMicrosoftDeviceCode(usePersonal)}
         onCancelMicrosoftDeviceCode={handleCancelMicrosoftDeviceCode}
         deviceCodeInfo={deviceCodeInfo}
         isSigningIn={isSigningIn}
@@ -536,6 +558,16 @@ export default function App() {
               NPI {settings?.npi || '1689363368'}
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => openPortalSubTab('voice')}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-200 bg-slate-800/90 border border-slate-700 rounded hover:bg-slate-800 transition-colors"
+          >
+            <PhoneCall className="w-3.5 h-3.5 text-sky-400" />
+            {googleVoiceAccounts.length > 0
+              ? `Google Voice (${googleVoiceAccounts.length})`
+              : 'Connect Google Voice'}
+          </button>
           <button
             type="button"
             onClick={() => void handleSignOut()}
@@ -682,6 +714,7 @@ export default function App() {
                   onOpenClaim={handleOpenClaim}
                   onPreviewPdf={setPdfModal}
                   onOpenVoiceSms={setVoiceModal}
+                  onOpenShareFileSettings={() => openPortalSubTab('sharefile')}
                   onRefreshAll={refreshAllData}
                   onNotify={notify}
                 />
@@ -728,6 +761,7 @@ export default function App() {
                   onClearDraftSeed={() => setDraftSuperbillSeed(null)}
                   onRefreshAll={refreshAllData}
                   onPreviewPdf={setPdfModal}
+                  onOpenShareFileSettings={() => openPortalSubTab('sharefile')}
                   onNotify={notify}
                 />
               )}
@@ -755,7 +789,10 @@ export default function App() {
                   rates={rates}
                   claims={claims}
                   communications={communications}
+                  googleVoiceAccounts={googleVoiceAccounts}
                   settings={settings}
+                  userEmail={user.email || ''}
+                  initialSubTab={portalSubTab}
                   onRefreshAll={refreshAllData}
                   onPreviewPdf={setPdfModal}
                   onNotify={notify}
@@ -788,6 +825,11 @@ export default function App() {
           appointmentDate={voiceModal.appointmentDate}
           appointmentTime={voiceModal.appointmentTime}
           providerPhone={settings?.phone || '463-666-0887'}
+          voiceAccounts={googleVoiceAccounts}
+          onOpenVoiceSettings={() => {
+            setVoiceModal(null);
+            openPortalSubTab('voice');
+          }}
           onClose={() => setVoiceModal(null)}
           onLogged={async () => {
             notify(`Logged Google Voice outreach for ${voiceModal.patientName}.`, 'success');

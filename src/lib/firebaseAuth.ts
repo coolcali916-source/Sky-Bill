@@ -137,3 +137,40 @@ export async function signOutClinician(): Promise<void> {
     await signOut(auth);
   }
 }
+
+let voiceLinkerAuth: ReturnType<typeof getAuth> | null = null;
+
+function getVoiceLinkerAuth() {
+  if (!voiceLinkerAuth) {
+    const secondaryApp = initializeApp(firebaseConfig, 'skybill-google-voice-linker');
+    voiceLinkerAuth = getAuth(secondaryApp);
+  }
+  return voiceLinkerAuth;
+}
+
+/**
+ * Verifies and links a Google account for Google Voice calls/SMS without modifying
+ * the user's primary SkyBill session (works whether signed in via Google or Microsoft).
+ */
+export async function linkGoogleAccountForVoice(): Promise<{
+  email: string;
+  displayName: string;
+  googleUid: string;
+}> {
+  const secondaryAuth = getVoiceLinkerAuth();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const result = await signInWithPopup(secondaryAuth, provider);
+  const email = result.user.email || '';
+  const displayName = result.user.displayName || email || 'Google Voice Account';
+  const googleUid = result.user.uid;
+  try {
+    await signOut(secondaryAuth);
+  } catch {
+    // non-fatal cleanup of secondary linker auth
+  }
+  if (!email) {
+    throw new Error('Google account did not return an email address.');
+  }
+  return { email, displayName, googleUid };
+}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   ClipboardList,
+  CloudUpload,
   Copy,
   Download,
   ExternalLink,
@@ -43,6 +44,7 @@ interface SuperbillBuilderViewProps {
   onClearDraftSeed: () => void;
   onRefreshAll: () => Promise<void>;
   onPreviewPdf: (opts: { title: string; subtitle?: string; url: string; requiresAuth?: boolean; filename?: string }) => void;
+  onOpenShareFileSettings?: () => void;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
@@ -132,6 +134,7 @@ export function SuperbillBuilderView({
   onClearDraftSeed,
   onRefreshAll,
   onPreviewPdf,
+  onOpenShareFileSettings,
   onNotify,
 }: SuperbillBuilderViewProps) {
   const catalog = dsm5Codes.length > 0 ? dsm5Codes : DEFAULT_DSM5_CATALOG;
@@ -144,6 +147,10 @@ export function SuperbillBuilderView({
   );
   const [saving, setSaving] = useState(false);
   const [syncingPortal, setSyncingPortal] = useState(false);
+  const [uploadingShareFile, setUploadingShareFile] = useState(false);
+  const [sharefilePasswordConfigured, setSharefilePasswordConfigured] = useState<boolean | null>(null);
+  const [showSharefilePwdPrompt, setShowSharefilePwdPrompt] = useState(false);
+  const [sessionSharefilePwd, setSessionSharefilePwd] = useState('');
   const [copiedPacket, setCopiedPacket] = useState(false);
 
   // Editable form state
@@ -167,7 +174,26 @@ export function SuperbillBuilderView({
   const [status, setStatus] = useState<Claim['status']>('ready');
   const [portalClaimRef, setPortalClaimRef] = useState('');
   const [portalSyncStatus, setPortalSyncStatus] = useState<Claim['portalSyncStatus']>('not_synced');
+  const [sharefileUploadStatus, setSharefileUploadStatus] = useState<
+    'not_uploaded' | 'uploaded' | 'failed'
+  >('not_uploaded');
+  const [sharefileRemotePath, setSharefileRemotePath] = useState('');
+  const [sharefileUploadedAt, setSharefileUploadedAt] = useState<string | null>(null);
   const [lineItems, setLineItems] = useState<ClaimLineItem[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    apiJson<{ passwordConfiguredInSecrets: boolean }>('/api/sharefile/status')
+      .then((res) => {
+        if (active) setSharefilePasswordConfigured(Boolean(res.passwordConfiguredInSecrets));
+      })
+      .catch(() => {
+        // non-blocking
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const resolvePatientAuthVisits = (pid: number, authId?: number | null): number => {
     const auth =
@@ -214,6 +240,9 @@ export function SuperbillBuilderView({
     setStatus(claim.status);
     setPortalClaimRef(claim.portalClaimRef);
     setPortalSyncStatus(claim.portalSyncStatus);
+    setSharefileUploadStatus(claim.sharefileUploadStatus || 'not_uploaded');
+    setSharefileRemotePath(claim.sharefileRemotePath || '');
+    setSharefileUploadedAt(claim.sharefileUploadedAt || null);
     setLineItems(claim.lineItems.length > 0 ? claim.lineItems : []);
   };
 
@@ -259,6 +288,9 @@ export function SuperbillBuilderView({
     setStatus('ready');
     setPortalClaimRef('');
     setPortalSyncStatus('not_synced');
+    setSharefileUploadStatus('not_uploaded');
+    setSharefileRemotePath('');
+    setSharefileUploadedAt(null);
     setLineItems([
       {
         appointmentId: appt?.id ?? null,
@@ -596,6 +628,48 @@ export function SuperbillBuilderView({
       onNotify(err instanceof Error ? err.message : 'Failed to update portal sync.', 'error');
     } finally {
       setSyncingPortal(false);
+    }
+  };
+
+  const handleUploadToShareFile = async () => {
+    if (sharefilePasswordConfigured === false && !sessionSharefilePwd.trim()) {
+      setShowSharefilePwdPrompt(true);
+      onNotify(
+        'Enter your ShareFile FTP password for this session below (or add SHAREFILE_FTP_PASSWORD in Settings > Secrets).',
+        'error'
+      );
+      return;
+    }
+    const saved = await handleSaveClaim();
+    if (!saved) return;
+    setUploadingShareFile(true);
+    try {
+      const res = await apiJson<{
+        claim: Claim;
+        upload: { remotePath: string; host: string; port: number };
+      }>(`/api/sharefile/claims/${saved.id}/upload`, {
+        method: 'POST',
+        body: JSON.stringify({
+          password: sessionSharefilePwd.trim() || undefined,
+        }),
+      });
+      if (res.claim) {
+        loadExistingClaim(res.claim);
+      }
+      setShowSharefilePwdPrompt(false);
+      await onRefreshAll();
+      onNotify(
+        `Uploaded ${saved.claimNumber} PDF to ShareFile FTPS (${res.upload.remotePath}).`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ShareFile FTP upload failed.';
+      if (/password/i.test(msg)) {
+        setShowSharefilePwdPrompt(true);
+      }
+      onNotify(msg, 'error');
+    } finally {
+      setUploadingShareFile(false);
     }
   };
 
@@ -1296,50 +1370,121 @@ export function SuperbillBuilderView({
             </div>
           </div>
 
-          {/* SkyTherapist Portal Sync Footer */}
-          <div className="pt-4 border-t border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-50 -mx-6 -mb-6 px-6 py-4">
-            <div className="text-xs">
-              <div className="font-medium text-slate-900">
-                SkyTherapist Portal Claim Sync (portal.skytherapist.io)
+          {/* ShareFile FTPS & SkyTherapist Portal Sync Footer */}
+          <div className="pt-4 border-t border-slate-200 space-y-4 bg-slate-50 -mx-6 -mb-6 px-6 py-4">
+            {/* ShareFile Implicit FTPS (Port 990) Row */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+              <div className="text-xs">
+                <div className="font-medium text-slate-900 flex items-center gap-1.5">
+                  <CloudUpload className="w-3.5 h-3.5 text-[#0369A1]" />
+                  ShareFile FTPS Upload (pgmbilling.sharefileftp.com · Implicit SSL/TLS Port 990)
+                </div>
+                <div className="text-slate-600 mt-0.5">
+                  FTP Status:{' '}
+                  <span
+                    className={`font-medium ${
+                      sharefileUploadStatus === 'uploaded'
+                        ? 'text-emerald-700'
+                        : sharefileUploadStatus === 'failed'
+                          ? 'text-red-700'
+                          : 'text-slate-700'
+                    }`}
+                  >
+                    {sharefileUploadStatus === 'uploaded'
+                      ? 'Uploaded'
+                      : sharefileUploadStatus === 'failed'
+                        ? 'Upload Failed'
+                        : 'Not Uploaded'}
+                  </span>
+                  {sharefileRemotePath ? (
+                    <span className="font-mono text-slate-600"> · {sharefileRemotePath}</span>
+                  ) : (
+                    <span className="font-mono text-slate-500">
+                      {' '}
+                      · Folder {settings?.sharefileFolder || '/'}
+                    </span>
+                  )}
+                  {sharefileUploadedAt ? ` · ${sharefileUploadedAt}` : ''}
+                </div>
               </div>
-              <div className="text-slate-600 mt-0.5">
-                Sync Status: <span className="font-medium capitalize">{portalSyncStatus.replace('_', ' ')}</span>
-                {portalClaimRef ? ` · Portal Ref ${portalClaimRef}` : ''}
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {showSharefilePwdPrompt && (
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={sessionSharefilePwd}
+                    onChange={(e) => setSessionSharefilePwd(e.target.value)}
+                    placeholder="Session ShareFile FTP Password"
+                    className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded w-52 focus:outline-none focus:border-[#0369A1]"
+                  />
+                )}
+                {onOpenShareFileSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenShareFileSettings}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    FTP Settings
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={uploadingShareFile || saving}
+                  onClick={() => void handleUploadToShareFile()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-[#0369A1] rounded hover:bg-[#075985] disabled:opacity-60 whitespace-nowrap"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {uploadingShareFile ? 'Uploading PDF...' : 'Upload to ShareFile FTP'}
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <input
-                value={portalClaimRef}
-                onChange={(e) => setPortalClaimRef(e.target.value)}
-                placeholder="Portal Confirmation #"
-                className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded w-40"
-              />
-              <button
-                type="button"
-                onClick={() => void handleCopyPortalPacket()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
-              >
-                {copiedPacket ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedPacket ? 'Copied Packet' : 'Copy Packet'}
-              </button>
-              <a
-                href={settings?.portalUrl || 'https://portal.skytherapist.io'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
-              >
-                Open Portal
-                <ExternalLink className="w-3 h-3" />
-              </a>
-              <button
-                type="button"
-                disabled={syncingPortal}
-                onClick={() => void handleMarkPortalSynced()}
-                className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
-              >
-                {syncingPortal ? 'Syncing...' : 'Mark Synced'}
-              </button>
+            {/* SkyTherapist Portal Row */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="text-xs">
+                <div className="font-medium text-slate-900">
+                  SkyTherapist Portal Claim Sync (portal.skytherapist.io)
+                </div>
+                <div className="text-slate-600 mt-0.5">
+                  Sync Status: <span className="font-medium capitalize">{portalSyncStatus.replace('_', ' ')}</span>
+                  {portalClaimRef ? ` · Portal Ref ${portalClaimRef}` : ''}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  value={portalClaimRef}
+                  onChange={(e) => setPortalClaimRef(e.target.value)}
+                  placeholder="Portal Confirmation #"
+                  className="px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded w-40"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPortalPacket()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+                >
+                  {copiedPacket ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedPacket ? 'Copied Packet' : 'Copy Packet'}
+                </button>
+                <a
+                  href={settings?.portalUrl || 'https://portal.skytherapist.io'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap"
+                >
+                  Open Portal
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="button"
+                  disabled={syncingPortal}
+                  onClick={() => void handleMarkPortalSynced()}
+                  className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  {syncingPortal ? 'Syncing...' : 'Mark Synced'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

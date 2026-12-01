@@ -97,8 +97,8 @@ export interface MicrosoftDeviceCodeState {
 
 interface SignInScreenProps {
   onSignInGoogle: () => void;
-  onSignInMicrosoft: () => void;
-  onStartMicrosoftDeviceCode: () => void;
+  onSignInMicrosoft: (usePersonalOutlook: boolean) => void;
+  onStartMicrosoftDeviceCode: (usePersonalOutlook: boolean) => void;
   onCancelMicrosoftDeviceCode: () => void;
   deviceCodeInfo: MicrosoftDeviceCodeState | null;
   isSigningIn: boolean;
@@ -121,6 +121,7 @@ export function ClinicianSignInScreen({
   error,
 }: SignInScreenProps) {
   const [copiedCode, setCopiedCode] = React.useState(false);
+  const [usePersonalOutlook, setUsePersonalOutlook] = React.useState(true);
 
   const handleCopyAndOpenDeviceLogin = () => {
     if (!deviceCodeInfo) return;
@@ -163,9 +164,9 @@ export function ClinicianSignInScreen({
                 <div className="flex items-start gap-3">
                   <FileText className="w-4 h-4 text-[#0369A1] mt-0.5 shrink-0" />
                   <div className="text-sm">
-                    <span className="font-medium text-slate-900">Official Superbill PDF Engine</span>
+                    <span className="font-medium text-slate-900">Official Superbill PDF & ShareFile FTPS</span>
                     <p className="text-slate-600 text-xs mt-0.5">
-                      Auto-populates all AcroForm fields with Med Management (60% CMS) or Therapy ($65/hr) rates.
+                      Auto-populates all AcroForm fields, generates DSM-5 treatment plans, and uploads completed claims via ShareFile Implicit FTPS (Port 990).
                     </p>
                   </div>
                 </div>
@@ -181,9 +182,9 @@ export function ClinicianSignInScreen({
                 <div className="flex items-start gap-3">
                   <PhoneCall className="w-4 h-4 text-[#0369A1] mt-0.5 shrink-0" />
                   <div className="text-sm">
-                    <span className="font-medium text-slate-900">Google Voice Outreach & Portal Sync</span>
+                    <span className="font-medium text-slate-900">Connected Google Voice Accounts & Portal Sync</span>
                     <p className="text-slate-600 text-xs mt-0.5">
-                      Launch calls/SMS reminders and prepare claim packets for portal.skytherapist.io.
+                      Link one or more Google Voice accounts once signed in to place calls/SMS reminders and prepare claim packets for portal.skytherapist.io.
                     </p>
                   </div>
                 </div>
@@ -217,7 +218,7 @@ export function ClinicianSignInScreen({
             {deviceCodeInfo ? (
               <div className="p-4 rounded-md border border-slate-300 bg-white space-y-3">
                 <div className="text-xs font-semibold text-slate-900">
-                  Microsoft Sign-In Code (No Redirect)
+                  Microsoft Sign-In Code ({usePersonalOutlook ? 'Personal Outlook.com' : 'Entra Tenant'})
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Enter this code at{' '}
@@ -247,7 +248,7 @@ export function ClinicianSignInScreen({
                   </button>
                 </div>
                 <p className="text-[11px] text-slate-500 border-t border-slate-100 pt-2 leading-relaxed">
-                  Seeing Microsoft Error <span className="font-mono text-slate-700">530035</span>? Your Entra tenant&apos;s Security Defaults block device-code login—use{' '}
+                  Seeing Microsoft Error <span className="font-mono text-slate-700">530035</span>? Ensure <strong>Personal @outlook.com</strong> is selected below (or open{' '}
                   <a
                     href="https://ais-pre-euoxu6iqat7tkym2i2h6hz-514946430641.us-east1.run.app"
                     target="_blank"
@@ -255,8 +256,8 @@ export function ClinicianSignInScreen({
                     className="text-[#0369A1] font-medium hover:underline"
                   >
                     the Shared App URL
-                  </a>{' '}
-                  with standard <strong>Sign in with Microsoft</strong> instead.
+                  </a>
+                  ), and if your Entra tenant blocks unregistered devices, disable Security Defaults or switch the app&apos;s Azure Manifest <span className="font-mono">signInAudience</span> to <span className="font-mono">AzureADandPersonalMicrosoftAccount</span>.
                 </p>
               </div>
             ) : (
@@ -271,7 +272,7 @@ export function ClinicianSignInScreen({
                   }
                 />
                 <MicrosoftSignInButton
-                  onClick={onSignInMicrosoft}
+                  onClick={() => onSignInMicrosoft(usePersonalOutlook)}
                   disabled={isSigningIn}
                   label={
                     isSigningIn && signingInProvider === 'microsoft'
@@ -280,16 +281,29 @@ export function ClinicianSignInScreen({
                   }
                 />
                 {microsoftConfigured && (
-                  <button
-                    type="button"
-                    disabled={isSigningIn}
-                    onClick={onStartMicrosoftDeviceCode}
-                    className="w-full py-2 px-3 text-xs font-medium text-[#0369A1] bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors disabled:opacity-50"
-                  >
-                    {isSigningIn && signingInProvider === 'microsoft_code'
-                      ? 'Generating Microsoft sign-in code...'
-                      : 'Sign in with Microsoft Code (Preview / No 403 Redirect)'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={isSigningIn}
+                      onClick={() => onStartMicrosoftDeviceCode(usePersonalOutlook)}
+                      className="w-full py-2 px-3 text-xs font-medium text-[#0369A1] bg-white border border-slate-300 rounded hover:bg-slate-50 transition-colors disabled:opacity-50"
+                    >
+                      {isSigningIn && signingInProvider === 'microsoft_code'
+                        ? 'Generating Microsoft sign-in code...'
+                        : 'Sign in with Microsoft Code (Preview / No 403 Redirect)'}
+                    </button>
+                    <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={usePersonalOutlook}
+                        onChange={(e) => setUsePersonalOutlook(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-[#0369A1]"
+                      />
+                      <span>
+                        Use Personal <span className="font-mono">@outlook.com</span> consumer endpoint (bypasses Entra tenant Error 530035 on unregistered devices)
+                      </span>
+                    </label>
+                  </>
                 )}
               </div>
             )}

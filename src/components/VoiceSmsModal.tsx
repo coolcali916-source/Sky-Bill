@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
-import { Check, Copy, ExternalLink, MessageSquare, PhoneCall, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Check, Copy, ExternalLink, MessageSquare, PhoneCall, Plus, X } from 'lucide-react';
 import { apiJson } from '../lib/api.ts';
-import type { CommunicationLog } from '../types/skybill.ts';
+import type { CommunicationLog, GoogleVoiceAccount } from '../types/skybill.ts';
 
 interface VoiceSmsModalProps {
   patientId: number;
@@ -11,6 +11,8 @@ interface VoiceSmsModalProps {
   appointmentDate?: string;
   appointmentTime?: string;
   providerPhone: string;
+  voiceAccounts: GoogleVoiceAccount[];
+  onOpenVoiceSettings?: () => void;
   onClose: () => void;
   onLogged: (log: CommunicationLog) => void;
 }
@@ -29,14 +31,31 @@ export function VoiceSmsModal({
   appointmentDate,
   appointmentTime,
   providerPhone,
+  voiceAccounts,
+  onOpenVoiceSettings,
   onClose,
   onLogged,
 }: VoiceSmsModalProps) {
+  const defaultAccount = useMemo(
+    () => voiceAccounts.find((a) => a.isDefault) || voiceAccounts[0] || null,
+    [voiceAccounts]
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<number | ''>(
+    defaultAccount ? defaultAccount.id : ''
+  );
+
+  const selectedAccount = useMemo(
+    () => voiceAccounts.find((a) => a.id === selectedAccountId) || defaultAccount,
+    [voiceAccounts, selectedAccountId, defaultAccount]
+  );
+
+  const activeCallbackNumber = selectedAccount?.phoneNumber || providerPhone;
+
   const firstName = patientName.split(/\s+/)[0] || 'Patient';
   const formattedFirst = firstName.charAt(0).toUpperCase() + firstName.slice(1).toLowerCase();
   const defaultTemplate = appointmentDate
-    ? `Hi ${formattedFirst}, this is Dr. Jason Smith's office (Sky Therapist). Friendly reminder of your upcoming telehealth appointment on ${appointmentDate}${appointmentTime ? ` at ${appointmentTime}` : ''}. Please reply CONFIRM or call ${providerPhone} if you need to reschedule.`
-    : `Hi ${formattedFirst}, this is Dr. Jason Smith's office (Sky Therapist) reaching out regarding your TRICARE West behavioral health referral. Please reply or call ${providerPhone} to confirm your telehealth appointment time.`;
+    ? `Hi ${formattedFirst}, this is Dr. Jason Smith's office (Sky Therapist). Friendly reminder of your upcoming telehealth appointment on ${appointmentDate}${appointmentTime ? ` at ${appointmentTime}` : ''}. Please reply CONFIRM or call ${activeCallbackNumber} if you need to reschedule.`
+    : `Hi ${formattedFirst}, this is Dr. Jason Smith's office (Sky Therapist) reaching out regarding your TRICARE West behavioral health referral. Please reply or call ${activeCallbackNumber} to confirm your telehealth appointment time.`;
 
   const [phone, setPhone] = useState(initialPhone || '');
   const [message, setMessage] = useState(defaultTemplate);
@@ -46,12 +65,16 @@ export function VoiceSmsModal({
 
   const cleanDigits = normalizeUsDigits(phone);
   const isValidPhone = cleanDigits.length === 10;
+  const authUserParam = selectedAccount?.accountEmail
+    ? `authuser=${encodeURIComponent(selectedAccount.accountEmail)}`
+    : '';
+
   const gvCallUrl = isValidPhone
-    ? `https://voice.google.com/u/0/calls?a=nc,%2B1${cleanDigits}`
-    : 'https://voice.google.com/u/0/calls';
+    ? `https://voice.google.com/u/0/calls?a=nc,%2B1${cleanDigits}${authUserParam ? `&${authUserParam}` : ''}`
+    : `https://voice.google.com/u/0/calls${authUserParam ? `?${authUserParam}` : ''}`;
   const gvSmsUrl = isValidPhone
-    ? `https://voice.google.com/u/0/messages?itemId=t.%2B1${cleanDigits}`
-    : 'https://voice.google.com/u/0/messages';
+    ? `https://voice.google.com/u/0/messages?itemId=t.%2B1${cleanDigits}${authUserParam ? `&${authUserParam}` : ''}`
+    : `https://voice.google.com/u/0/messages${authUserParam ? `?${authUserParam}` : ''}`;
 
   const handleCopyMessage = async () => {
     try {
@@ -86,6 +109,8 @@ export function VoiceSmsModal({
           appointmentId: appointmentId ?? null,
           channel,
           phoneNumber: phone.trim(),
+          voiceAccountEmail: selectedAccount?.accountEmail || '',
+          voiceAccountNumber: selectedAccount?.phoneNumber || providerPhone,
           messageBody: channel === 'sms' ? message : `Google Voice outbound call placed to ${phone.trim()}`,
           status: 'launched_gv',
         }),
@@ -126,6 +151,44 @@ export function VoiceSmsModal({
         </div>
 
         <div className="p-5 space-y-4">
+          {/* Connected Google Voice Account Selector */}
+          <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-slate-700">
+                Google Voice Account
+              </label>
+              {onOpenVoiceSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenVoiceSettings}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#0369A1] hover:underline"
+                >
+                  <Plus className="w-3 h-3" />
+                  {voiceAccounts.length > 0 ? 'Manage Accounts' : 'Connect Google Voice'}
+                </button>
+              )}
+            </div>
+            {voiceAccounts.length > 0 ? (
+              <select
+                value={selectedAccount?.id ?? ''}
+                onChange={(e) => setSelectedAccountId(Number(e.target.value))}
+                className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0369A1]"
+              >
+                {voiceAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.accountLabel} ({acc.accountEmail})
+                    {acc.phoneNumber ? ` · ${acc.phoneNumber}` : ''}
+                    {acc.isDefault ? ' [Default]' : ''}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="text-xs text-slate-600">
+                No Google Voice account connected yet. Launches default browser Google Voice session using clinic callback number <span className="font-mono">{providerPhone}</span>.
+              </p>
+            )}
+          </div>
+
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
               Patient Phone Number
@@ -165,7 +228,8 @@ export function VoiceSmsModal({
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded focus:outline-none focus:border-[#0369A1] leading-relaxed"
             />
             <p className="text-xs text-slate-500 mt-1">
-              Clicking Launch SMS copies this reminder to your clipboard, logs the outreach in SQLite, and opens the Google Voice thread.
+              Clicking Launch SMS copies this reminder to your clipboard, logs the outreach in SQLite, and opens Google Voice
+              {selectedAccount ? ` as ${selectedAccount.accountEmail}` : ''}.
             </p>
           </div>
 

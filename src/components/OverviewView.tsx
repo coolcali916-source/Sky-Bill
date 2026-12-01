@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   Check,
+  CloudUpload,
   FileText,
   Mail,
   Pencil,
@@ -54,6 +55,7 @@ interface OverviewViewProps {
     appointmentDate?: string;
     appointmentTime?: string;
   }) => void;
+  onOpenShareFileSettings?: () => void;
   onRefreshAll: () => Promise<void>;
   onNotify: (message: string, tone?: 'success' | 'error') => void;
 }
@@ -106,6 +108,7 @@ export function OverviewView({
   onOpenClaim,
   onPreviewPdf,
   onOpenVoiceSms,
+  onOpenShareFileSettings,
   onRefreshAll,
   onNotify,
 }: OverviewViewProps) {
@@ -118,6 +121,7 @@ export function OverviewView({
   const [submitMode, setSubmitMode] = useState<SubmitMode>('claim');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submittingClaimId, setSubmittingClaimId] = useState<number | null>(null);
+  const [uploadingSharefileClaimId, setUploadingSharefileClaimId] = useState<number | null>(null);
 
   // Quick Submit: Claim form
   const defaultPatient = patients[0];
@@ -507,6 +511,29 @@ export function OverviewView({
       onNotify(err instanceof Error ? err.message : 'Failed to submit claim.', 'error');
     } finally {
       setSubmittingClaimId(null);
+    }
+  };
+
+  const handleQuickShareFileUpload = async (claim: Claim) => {
+    setUploadingSharefileClaimId(claim.id);
+    try {
+      const res = await apiJson<{ upload: { remotePath: string } }>(
+        `/api/sharefile/claims/${claim.id}/upload`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      await onRefreshAll();
+      onNotify(
+        `Uploaded ${claim.claimNumber} to ShareFile FTPS (${res.upload.remotePath}).`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ShareFile FTP upload failed.';
+      onNotify(msg, 'error');
+      if (/password/i.test(msg) && onOpenShareFileSettings) {
+        onOpenShareFileSettings();
+      }
+    } finally {
+      setUploadingSharefileClaimId(null);
     }
   };
 
@@ -1283,14 +1310,26 @@ export function OverviewView({
                 Submit ready claims directly to portal.skytherapist.io, edit claim details inline, or export print-ready Superbill PDFs.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('superbills')}
-              className="inline-flex items-center gap-1 text-xs font-medium text-[#0369A1] hover:underline whitespace-nowrap shrink-0"
-            >
-              Full Superbill Builder
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {onOpenShareFileSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenShareFileSettings}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-[#0369A1] whitespace-nowrap shrink-0"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  ShareFile FTP Queue
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onNavigate('superbills')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#0369A1] hover:underline whitespace-nowrap shrink-0"
+              >
+                Full Superbill Builder
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -1347,9 +1386,24 @@ export function OverviewView({
                           ${claim.estimatedPayout.toFixed(2)}
                         </td>
                         <td className="py-3 px-4 text-xs whitespace-nowrap">
-                          <span className={st.cls}>{st.label}</span>
-                          <span className="text-slate-300 mx-1.5">·</span>
-                          <span className={ps.cls}>{ps.label}</span>
+                          <div>
+                            <span className={st.cls}>{st.label}</span>
+                            <span className="text-slate-300 mx-1.5">·</span>
+                            <span className={ps.cls}>{ps.label}</span>
+                          </div>
+                          {claim.sharefileUploadStatus === 'uploaded' && (
+                            <div
+                              title={claim.sharefileRemotePath || 'Uploaded to ShareFile'}
+                              className="text-[11px] text-emerald-700 font-mono mt-0.5 truncate max-w-[200px]"
+                            >
+                              ShareFile: {claim.sharefileRemotePath || 'Uploaded'}
+                            </div>
+                          )}
+                          {claim.sharefileUploadStatus === 'failed' && (
+                            <div className="text-[11px] text-red-700 mt-0.5">
+                              ShareFile FTP failed
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-6 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
@@ -1364,6 +1418,20 @@ export function OverviewView({
                                 {submittingClaimId === claim.id ? 'Submitting...' : 'Submit'}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              disabled={uploadingSharefileClaimId === claim.id}
+                              onClick={() => void handleQuickShareFileUpload(claim)}
+                              title="Upload Superbill PDF to ShareFile Implicit FTPS (Port 990)"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0369A1] bg-white border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap disabled:opacity-60"
+                            >
+                              <CloudUpload className="w-3 h-3" />
+                              {uploadingSharefileClaimId === claim.id
+                                ? 'Uploading...'
+                                : claim.sharefileUploadStatus === 'uploaded'
+                                  ? 'Re-Upload'
+                                  : 'ShareFile'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => openEditClaim(claim)}

@@ -17,6 +17,7 @@ import type {
   DashboardSummary,
   Dsm5CodeEntry,
   EmailSyncLog,
+  GoogleVoiceAccount,
   Patient,
   ProviderSettings,
   RateSheetEntry,
@@ -226,6 +227,20 @@ db.exec(`
     is_custom INTEGER NOT NULL DEFAULT 0
   );
 
+  CREATE TABLE IF NOT EXISTS google_voice_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_uid TEXT NOT NULL,
+    account_email TEXT NOT NULL,
+    account_label TEXT NOT NULL DEFAULT '',
+    phone_number TEXT NOT NULL DEFAULT '',
+    google_uid TEXT NOT NULL DEFAULT '',
+    verified_via_google INTEGER NOT NULL DEFAULT 0,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(owner_uid, account_email)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_authorizations_patient ON authorizations(patient_id);
   CREATE INDEX IF NOT EXISTS idx_appointments_patient ON appointments(patient_id);
   CREATE INDEX IF NOT EXISTS idx_appointments_date ON appointments(appointment_date);
@@ -233,17 +248,45 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_claim_lines_claim ON claim_line_items(claim_id);
   CREATE INDEX IF NOT EXISTS idx_comms_patient ON communications(patient_id);
   CREATE INDEX IF NOT EXISTS idx_dsm5_category ON dsm5_codes(category);
+  CREATE INDEX IF NOT EXISTS idx_gv_accounts_owner ON google_voice_accounts(owner_uid);
 `);
 
 // Safe incremental schema migrations for existing SQLite files
 function ensureClaimColumns() {
-  const cols = db.prepare('PRAGMA table_info(claims)').all() as Array<{ name: string }>;
-  const names = new Set(cols.map((c) => c.name));
-  if (!names.has('authorized_appointments')) {
+  const claimCols = db.prepare('PRAGMA table_info(claims)').all() as Array<{ name: string }>;
+  const claimNames = new Set(claimCols.map((c) => c.name));
+  if (!claimNames.has('authorized_appointments')) {
     db.exec('ALTER TABLE claims ADD COLUMN authorized_appointments INTEGER NOT NULL DEFAULT 0');
   }
-  if (!names.has('treatment_plans_json')) {
+  if (!claimNames.has('treatment_plans_json')) {
     db.exec("ALTER TABLE claims ADD COLUMN treatment_plans_json TEXT NOT NULL DEFAULT '[]'");
+  }
+  if (!claimNames.has('sharefile_upload_status')) {
+    db.exec("ALTER TABLE claims ADD COLUMN sharefile_upload_status TEXT NOT NULL DEFAULT 'not_uploaded'");
+  }
+  if (!claimNames.has('sharefile_remote_path')) {
+    db.exec("ALTER TABLE claims ADD COLUMN sharefile_remote_path TEXT NOT NULL DEFAULT ''");
+  }
+  if (!claimNames.has('sharefile_uploaded_at')) {
+    db.exec('ALTER TABLE claims ADD COLUMN sharefile_uploaded_at TEXT');
+  }
+
+  const settingCols = db.prepare('PRAGMA table_info(provider_settings)').all() as Array<{ name: string }>;
+  const settingNames = new Set(settingCols.map((c) => c.name));
+  if (!settingNames.has('sharefile_username')) {
+    db.exec("ALTER TABLE provider_settings ADD COLUMN sharefile_username TEXT NOT NULL DEFAULT 'u56f28bf6f'");
+  }
+  if (!settingNames.has('sharefile_folder')) {
+    db.exec("ALTER TABLE provider_settings ADD COLUMN sharefile_folder TEXT NOT NULL DEFAULT '/'");
+  }
+
+  const commCols = db.prepare('PRAGMA table_info(communications)').all() as Array<{ name: string }>;
+  const commNames = new Set(commCols.map((c) => c.name));
+  if (!commNames.has('voice_account_email')) {
+    db.exec("ALTER TABLE communications ADD COLUMN voice_account_email TEXT NOT NULL DEFAULT ''");
+  }
+  if (!commNames.has('voice_account_number')) {
+    db.exec("ALTER TABLE communications ADD COLUMN voice_account_number TEXT NOT NULL DEFAULT ''");
   }
 }
 ensureClaimColumns();
@@ -602,6 +645,8 @@ function mapProviderSettings(row: any): ProviderSettings {
     defaultRateTrack: row.default_rate_track,
     therapyHourlyRate: Number(row.therapy_hourly_rate),
     medMgmtPayoutPercent: Number(row.med_mgmt_payout_percent),
+    sharefileUsername: row.sharefile_username || 'u56f28bf6f',
+    sharefileFolder: row.sharefile_folder || '/',
     updatedAt: row.updated_at,
   };
 }
@@ -755,6 +800,9 @@ function mapClaim(row: any, lineItems: ClaimLineItem[]): Claim {
     portalSyncStatus: row.portal_sync_status,
     portalClaimRef: row.portal_claim_ref,
     portalSyncedAt: row.portal_synced_at ?? null,
+    sharefileUploadStatus: row.sharefile_upload_status || 'not_uploaded',
+    sharefileRemotePath: row.sharefile_remote_path || '',
+    sharefileUploadedAt: row.sharefile_uploaded_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     lineItems,
@@ -784,6 +832,8 @@ export function updateProviderSettings(input: Partial<ProviderSettings>): Provid
       default_rate_track = ?,
       therapy_hourly_rate = ?,
       med_mgmt_payout_percent = ?,
+      sharefile_username = ?,
+      sharefile_folder = ?,
       updated_at = datetime('now')
     WHERE id = 1
   `).run(
@@ -799,7 +849,9 @@ export function updateProviderSettings(input: Partial<ProviderSettings>): Provid
     input.googleVoiceNumber ?? current.googleVoiceNumber,
     input.defaultRateTrack ?? current.defaultRateTrack,
     input.therapyHourlyRate ?? current.therapyHourlyRate,
-    input.medMgmtPayoutPercent ?? current.medMgmtPayoutPercent
+    input.medMgmtPayoutPercent ?? current.medMgmtPayoutPercent,
+    input.sharefileUsername ?? current.sharefileUsername ?? 'u56f28bf6f',
+    input.sharefileFolder ?? current.sharefileFolder ?? '/'
   );
   return getProviderSettings();
 }
@@ -1586,6 +1638,31 @@ export function updateClaimPortalSync(
   return getClaimById(claimId);
 }
 
+export function updateClaimShareFileUpload(
+  claimId: number,
+  uploadStatus: 'not_uploaded' | 'uploaded' | 'failed',
+  remotePath: string,
+  advanceStatusIfReady = true
+): Claim | null {
+  const existing = getClaimById(claimId);
+  if (!existing) return null;
+  const nextClaimStatus =
+    uploadStatus === 'uploaded' && advanceStatusIfReady && (existing.status === 'ready' || existing.status === 'draft')
+      ? 'submitted'
+      : existing.status;
+
+  db.prepare(`
+    UPDATE claims SET
+      sharefile_upload_status = ?,
+      sharefile_remote_path = ?,
+      sharefile_uploaded_at = CASE WHEN ? = 'uploaded' THEN datetime('now') ELSE sharefile_uploaded_at END,
+      status = ?,
+      updated_at = datetime('now')
+    WHERE id = ?
+  `).run(uploadStatus, remotePath, uploadStatus, nextClaimStatus, claimId);
+  return getClaimById(claimId);
+}
+
 export function deleteClaim(id: number): boolean {
   const res = db.prepare('DELETE FROM claims WHERE id = ?').run(id);
   return res.changes > 0;
@@ -1658,6 +1735,8 @@ export function listCommunications(patientId?: number): CommunicationLog[] {
     appointmentId: r.appointment_id ?? null,
     channel: r.channel,
     phoneNumber: r.phone_number,
+    voiceAccountEmail: r.voice_account_email || '',
+    voiceAccountNumber: r.voice_account_number || '',
     messageBody: r.message_body,
     status: r.status,
     createdAt: r.created_at,
@@ -1669,17 +1748,23 @@ export function recordCommunication(input: {
   appointmentId?: number | null;
   channel: 'voice_call' | 'sms';
   phoneNumber: string;
+  voiceAccountEmail?: string;
+  voiceAccountNumber?: string;
   messageBody: string;
   status?: 'launched_gv' | 'sent' | 'completed';
 }): CommunicationLog {
   const res = db.prepare(`
-    INSERT INTO communications (patient_id, appointment_id, channel, phone_number, message_body, status)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO communications (
+      patient_id, appointment_id, channel, phone_number,
+      voice_account_email, voice_account_number, message_body, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     input.patientId,
     input.appointmentId ?? null,
     input.channel,
     input.phoneNumber,
+    input.voiceAccountEmail || '',
+    input.voiceAccountNumber || '',
     input.messageBody,
     input.status || 'launched_gv'
   );
@@ -1702,10 +1787,143 @@ export function recordCommunication(input: {
     appointmentId: row.appointment_id ?? null,
     channel: row.channel,
     phoneNumber: row.phone_number,
+    voiceAccountEmail: row.voice_account_email || '',
+    voiceAccountNumber: row.voice_account_number || '',
     messageBody: row.message_body,
     status: row.status,
     createdAt: row.created_at,
   };
+}
+
+function mapGoogleVoiceAccount(r: any): GoogleVoiceAccount {
+  return {
+    id: r.id,
+    ownerUid: r.owner_uid,
+    accountEmail: r.account_email,
+    accountLabel: r.account_label || r.account_email,
+    phoneNumber: r.phone_number || '',
+    googleUid: r.google_uid || '',
+    verifiedViaGoogle: Boolean(r.verified_via_google),
+    isDefault: Boolean(r.is_default),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function listGoogleVoiceAccounts(ownerUid: string): GoogleVoiceAccount[] {
+  const rows = db
+    .prepare(
+      'SELECT * FROM google_voice_accounts WHERE owner_uid = ? ORDER BY is_default DESC, id ASC'
+    )
+    .all(ownerUid);
+  return rows.map(mapGoogleVoiceAccount);
+}
+
+export function upsertGoogleVoiceAccount(input: {
+  ownerUid: string;
+  accountEmail: string;
+  accountLabel?: string;
+  phoneNumber?: string;
+  googleUid?: string;
+  verifiedViaGoogle?: boolean;
+  setDefault?: boolean;
+}): GoogleVoiceAccount {
+  const email = input.accountEmail.trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    throw new Error('A valid Google Voice account email is required.');
+  }
+  const label = (input.accountLabel || '').trim() || email;
+  const phone = (input.phoneNumber || '').trim();
+  const googleUid = (input.googleUid || '').trim();
+  const verified = input.verifiedViaGoogle ? 1 : 0;
+
+  return runTransaction(() => {
+    const existingCount = (
+      db
+        .prepare('SELECT COUNT(*) as c FROM google_voice_accounts WHERE owner_uid = ?')
+        .get(input.ownerUid) as { c: number }
+    ).c;
+    const shouldBeDefault = Boolean(input.setDefault) || existingCount === 0;
+    if (shouldBeDefault) {
+      db.prepare('UPDATE google_voice_accounts SET is_default = 0 WHERE owner_uid = ?').run(
+        input.ownerUid
+      );
+    }
+
+    const existing = db
+      .prepare('SELECT id FROM google_voice_accounts WHERE owner_uid = ? AND LOWER(account_email) = ?')
+      .get(input.ownerUid, email) as { id: number } | undefined;
+
+    let id: number;
+    if (existing) {
+      db.prepare(`
+        UPDATE google_voice_accounts SET
+          account_label = ?,
+          phone_number = ?,
+          google_uid = CASE WHEN ? != '' THEN ? ELSE google_uid END,
+          verified_via_google = CASE WHEN ? = 1 THEN 1 ELSE verified_via_google END,
+          is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END,
+          updated_at = datetime('now')
+        WHERE id = ?
+      `).run(label, phone, googleUid, googleUid, verified, shouldBeDefault ? 1 : 0, existing.id);
+      id = existing.id;
+    } else {
+      const res = db
+        .prepare(`
+          INSERT INTO google_voice_accounts (
+            owner_uid, account_email, account_label, phone_number,
+            google_uid, verified_via_google, is_default
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(input.ownerUid, email, label, phone, googleUid, verified, shouldBeDefault ? 1 : 0);
+      id = Number(res.lastInsertRowid);
+    }
+
+    if (shouldBeDefault && phone) {
+      db.prepare("UPDATE provider_settings SET google_voice_number = ?, updated_at = datetime('now') WHERE id = 1").run(
+        phone
+      );
+    }
+
+    const row = db.prepare('SELECT * FROM google_voice_accounts WHERE id = ?').get(id);
+    return mapGoogleVoiceAccount(row);
+  });
+}
+
+export function setDefaultGoogleVoiceAccount(id: number, ownerUid: string): GoogleVoiceAccount | null {
+  const existing = db
+    .prepare('SELECT * FROM google_voice_accounts WHERE id = ? AND owner_uid = ?')
+    .get(id, ownerUid) as any;
+  if (!existing) return null;
+
+  runTransaction(() => {
+    db.prepare('UPDATE google_voice_accounts SET is_default = 0 WHERE owner_uid = ?').run(ownerUid);
+    db.prepare(
+      "UPDATE google_voice_accounts SET is_default = 1, updated_at = datetime('now') WHERE id = ? AND owner_uid = ?"
+    ).run(id, ownerUid);
+    if (existing.phone_number) {
+      db.prepare("UPDATE provider_settings SET google_voice_number = ?, updated_at = datetime('now') WHERE id = 1").run(
+        existing.phone_number
+      );
+    }
+  });
+  const row = db.prepare('SELECT * FROM google_voice_accounts WHERE id = ?').get(id);
+  return row ? mapGoogleVoiceAccount(row) : null;
+}
+
+export function deleteGoogleVoiceAccount(id: number, ownerUid: string): boolean {
+  const res = db
+    .prepare('DELETE FROM google_voice_accounts WHERE id = ? AND owner_uid = ?')
+    .run(id, ownerUid);
+  if (res.changes > 0) {
+    const remaining = db
+      .prepare('SELECT id FROM google_voice_accounts WHERE owner_uid = ? ORDER BY is_default DESC, id ASC LIMIT 1')
+      .get(ownerUid) as { id: number } | undefined;
+    if (remaining) {
+      db.prepare('UPDATE google_voice_accounts SET is_default = 1 WHERE id = ?').run(remaining.id);
+    }
+  }
+  return res.changes > 0;
 }
 
 export function exportFullDatabaseSnapshot() {
